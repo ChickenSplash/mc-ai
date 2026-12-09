@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "mc-ai-gym",
+  "version": "0.3.0",
+  "name": "MC AI Gym",
+  "description": "Lets a Python agent drive Carpet fake players one step at a time: it sends what the bot observes, waits for an action, applies it and lets the game run on. Also records humans playing, as demonstrations.",
+  "license": "MIT",
+  "environment": "server",
+  "entrypoints": {
+    "server": ["dev.chickensplash.mcai.Gym"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16",
+    "fabric-lifecycle-events-v1": "*",
+    "fabric-message-api-v1": "*",
+    "fabric-events-interaction-v0": "*",
+    "fabric-entity-events-v1": "*",
+    "carpet": "*",
+    "java": ">=25"
+  }
+}

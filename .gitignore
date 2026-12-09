@@ -1,0 +1,11 @@
+# Generated or large: rebuilt by the steps in README.md
+server/data*/
+server/old-flat-worlds/
+mod/build/
+models/
+runs/
+demos/
+python/.venv/
+__pycache__/
+*.pyc
+.env

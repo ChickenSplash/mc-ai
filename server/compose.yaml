@@ -1,0 +1,218 @@
+# Normal worlds with caves (all the same seed), offline mode, reachable from this PC only.
+#   docker compose up -d --wait
+#   mc, mc2..mc16 (mc-ai, mc-ai-2..mc-ai-16)  training: game 25567, 25569-25583; agent bridge 5555, 5557-5571.
+#                                            8 bots each. Run fast while training; 2 CPUs and 2 GB each.
+#   Watch or record on any of them while it isn't training (play.py and !rec): the last one,
+#   mc16, is the usual choice, with `train.py --servers 15` leaving it free.
+# Join from Prism (the "Bot Training 26.3" instance): you arrive in creative, as an operator.
+# Fresh spots for the bot and for recordings are within MC_AI_RADIUS of 0,0, which
+# server/pregen.sh generates in advance (Chunky) so episodes don't wait on world generation.
+name: mc-ai
+
+x-env: &env
+  EULA: "TRUE"
+  TYPE: FABRIC
+  VERSION: "26.3"
+  FABRIC_LOADER_VERSION: "0.20.1"
+  MODRINTH_PROJECTS: "fabric-api,carpet,chunky"
+  ONLINE_MODE: "false"
+  LEVEL_TYPE: "minecraft:normal"
+  SEED: "mc-ai-strip-mine"
+  DIFFICULTY: normal
+  # Players joining start in creative. The bot is always spawned in survival.
+  MODE: creative
+  OPS: ChickenSplash
+  # The mod holds the server thread while Python thinks: no watchdog.
+  MAX_TICK_TIME: "-1"
+  # Vanilla stops ticking 60 s after the last real player leaves (the bot doesn't count),
+  # which would leave a connecting agent waiting forever.
+  PAUSE_WHEN_EMPTY_SECONDS: "0"
+  ENABLE_COMMAND_BLOCK: "false"
+  MEMORY: 2G
+  MC_AI_PORT: "5555"
+  MC_AI_RADIUS: "900"
+  VIEW_DISTANCE: "4"
+  SIMULATION_DISTANCE: "2"
+
+x-train: &train
+  image: itzg/minecraft-server:java25
+  cpus: 2.0
+  cpu_shares: 512
+
+services:
+  mc:
+    <<: *train
+    container_name: mc-ai
+    environment: *env
+    ports:
+      - "127.0.0.1:25567:25565/tcp"
+      - "127.0.0.1:5555:5555/tcp"
+    volumes:
+      - ./data:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc2:
+    <<: *train
+    container_name: mc-ai-2
+    environment: *env
+    ports:
+      - "127.0.0.1:25569:25565/tcp"
+      - "127.0.0.1:5557:5555/tcp"
+    volumes:
+      - ./data2:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc3:
+    <<: *train
+    container_name: mc-ai-3
+    environment: *env
+    ports:
+      - "127.0.0.1:25570:25565/tcp"
+      - "127.0.0.1:5558:5555/tcp"
+    volumes:
+      - ./data3:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc4:
+    <<: *train
+    container_name: mc-ai-4
+    environment: *env
+    ports:
+      - "127.0.0.1:25571:25565/tcp"
+      - "127.0.0.1:5559:5555/tcp"
+    volumes:
+      - ./data4:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc5:
+    <<: *train
+    container_name: mc-ai-5
+    environment: *env
+    ports:
+      - "127.0.0.1:25572:25565/tcp"
+      - "127.0.0.1:5560:5555/tcp"
+    volumes:
+      - ./data5:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc6:
+    <<: *train
+    container_name: mc-ai-6
+    environment: *env
+    ports:
+      - "127.0.0.1:25573:25565/tcp"
+      - "127.0.0.1:5561:5555/tcp"
+    volumes:
+      - ./data6:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc7:
+    <<: *train
+    container_name: mc-ai-7
+    environment: *env
+    ports:
+      - "127.0.0.1:25574:25565/tcp"
+      - "127.0.0.1:5562:5555/tcp"
+    volumes:
+      - ./data7:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc8:
+    <<: *train
+    container_name: mc-ai-8
+    environment: *env
+    ports:
+      - "127.0.0.1:25575:25565/tcp"
+      - "127.0.0.1:5563:5555/tcp"
+    volumes:
+      - ./data8:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc9:
+    <<: *train
+    container_name: mc-ai-9
+    environment: *env
+    ports:
+      - "127.0.0.1:25576:25565/tcp"
+      - "127.0.0.1:5564:5555/tcp"
+    volumes:
+      - ./data9:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc10:
+    <<: *train
+    container_name: mc-ai-10
+    environment: *env
+    ports:
+      - "127.0.0.1:25577:25565/tcp"
+      - "127.0.0.1:5565:5555/tcp"
+    volumes:
+      - ./data10:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc11:
+    <<: *train
+    container_name: mc-ai-11
+    environment: *env
+    ports:
+      - "127.0.0.1:25578:25565/tcp"
+      - "127.0.0.1:5566:5555/tcp"
+    volumes:
+      - ./data11:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc12:
+    <<: *train
+    container_name: mc-ai-12
+    environment: *env
+    ports:
+      - "127.0.0.1:25579:25565/tcp"
+      - "127.0.0.1:5567:5555/tcp"
+    volumes:
+      - ./data12:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc13:
+    <<: *train
+    container_name: mc-ai-13
+    environment: *env
+    ports:
+      - "127.0.0.1:25580:25565/tcp"
+      - "127.0.0.1:5568:5555/tcp"
+    volumes:
+      - ./data13:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc14:
+    <<: *train
+    container_name: mc-ai-14
+    environment: *env
+    ports:
+      - "127.0.0.1:25581:25565/tcp"
+      - "127.0.0.1:5569:5555/tcp"
+    volumes:
+      - ./data14:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc15:
+    <<: *train
+    container_name: mc-ai-15
+    environment: *env
+    ports:
+      - "127.0.0.1:25582:25565/tcp"
+      - "127.0.0.1:5570:5555/tcp"
+    volumes:
+      - ./data15:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
+  mc16:
+    <<: *train
+    container_name: mc-ai-16
+    environment: *env
+    ports:
+      - "127.0.0.1:25583:25565/tcp"
+      - "127.0.0.1:5571:5555/tcp"
+    volumes:
+      - ./data16:/data
+      - ../mod/build/jar:/mods:ro
+      - ../demos:/demos
