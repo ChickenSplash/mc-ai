@@ -9,6 +9,17 @@ what the player did at each step. Saves models/agent/bc.zip; start RL from it wi
 
 The accuracies it prints are per action part on held-out play (the last 10% of every recording):
 how often its most likely choice matches the player's. Turning is noisy by nature.
+
+What it learns from, step by step (each run prints the counts):
+- Only survival and adventure play; the steps just before a death aren't copied.
+- AFK: a minute or more of doing nothing is left out.
+- Build printer: steps where blocks are placed faster than a person can (a schematic printer) are
+  left out, with a few seconds either side.
+- Fights count more: while a hostile mob is after the player or a creeper's fuse is running, and a
+  few seconds either side, each step weighs FIGHT_WEIGHT times as much (not stacking).
+- Spec v2 recordings (mod 0.4, 0.5) are repaired: riding is worked out from the mount moving with
+  the player, and the right click that got them on (which those mods didn't record) is put back
+  on the step whose crosshair was on the mount.
 """
 
 import argparse
@@ -16,6 +27,7 @@ import gzip
 import json
 import time
 import zlib
+from collections import Counter
 from pathlib import Path
 
 import gymnasium as gym
@@ -31,6 +43,15 @@ ROOT = Path(__file__).resolve().parent.parent
 RECORDINGS = ROOT / "recordings"
 DEATH_BLANK = 10  # steps before a death not to copy: the mistake that killed the player
 PLAYABLE_MODES = {"survival", "adventure"}
+STEPS_PER_SECOND = 20 / spec.FRAME_SKIP
+AFK_STEPS = int(60 * STEPS_PER_SECOND)       # this long doing nothing is AFK
+PRINTER_PAD = int(5 * STEPS_PER_SECOND)      # dropped either side of a printer burst
+FIGHT_PAD = int(3 * STEPS_PER_SECOND)        # counted either side of a fight moment
+FIGHT_WEIGHT = 6.0
+MOUNT_CLICK_LOOKBACK = 8                     # steps before getting on to look for the click
+# Mounts and vehicles by name word (mods add their own boats and carts with these words).
+RIDEABLE_WORDS = {"horse", "donkey", "mule", "llama", "pig", "strider", "camel", "ghast", "nautilus",
+                  "boat", "raft", "minecart"}
 
 
 class SpacesEnv(gym.Env):
@@ -55,23 +76,110 @@ def read_lines(path):
     return lines
 
 
-def load_recording(path):
+def _windows(flags, pad):
+    """flags widened by pad steps either side, and how many separate windows that makes."""
+    out = np.zeros(len(flags), bool)
+    for i in np.flatnonzero(flags):
+        out[max(0, i - pad):i + pad + 1] = True
+    return out, int(np.sum(out[1:] & ~out[:-1]) + (out[0] if len(out) else 0))
+
+
+def infer_vehicle(raw, table):
+    """Spec v2 snapshots have no riding flag: a mount or vehicle right under the player, moving with
+    them, means they ride it. Adds `vehicle` and `s.riding` as spec v3 has them."""
+    best = None
+    for e in raw.get("ents", []):
+        typ, ah, ri, up = e[0], e[4], e[5], e[6]
+        name = table.ent_names[typ] if typ < len(table.ent_names) else ""
+        if abs(ah) < 0.6 and abs(ri) < 0.6 and -2.0 < up < 0.2 and set(name.split("_")) & RIDEABLE_WORDS:
+            if best is None or abs(up) < abs(best[6]):
+                best = e
+    raw["s"]["riding"] = best is not None
+    if best is not None:
+        raw["vehicle"] = [best[0], best[7], best[8], best[9]]
+
+
+def _placed_count(prev, act, obs, table):
+    """Blocks placed during a step: from the mod's events, or (before mod 0.5) from block items used
+    up with no menu open and no click, drop or cursor that could explain it."""
+    if "placed" in obs["ev"]:
+        return len(obs["ev"]["placed"])
+    if prev["menu"]["type"] != -1 or obs["menu"]["type"] != -1 or act["slot"] or act["drop"] or prev["cursor"][0] or obs["cursor"][0]:
+        return 0
+    before, after = spec.inventory_counts(prev), spec.inventory_counts(obs)
+    return sum(n - after.get(i, 0) for i, n in before.items() if i and table.items[i][13] > 0 and n > after.get(i, 0))
+
+
+def _fighting(raw, table):
+    """A hostile mob targeting the player, or a creeper about to go off, within reach of the snapshot."""
+    for e in raw.get("ents", []):
+        typ, special, targeting = e[0], e[14], e[15]
+        name = table.ent_names[typ] if typ < len(table.ent_names) else ""
+        if targeting and table.ents[typ + 1][0] > 0:  # category 0: monster
+            return True
+        if name == "creeper" and special > 0:
+            return True
+    return False
+
+
+def load_recording(path, stats):
     """A recording as (table hash, [segments]); a segment is unbroken survival play (split at
-    deaths and at time spent in creative or spectator mode)."""
+    deaths and at time spent in creative or spectator mode). `stats` adds up what was filtered."""
     lines = read_lines(path)
     meta = lines[0].get("meta", {})
+    table = spec.Table.load(meta["table"])
+    old = meta.get("obs_version", 2) < 3
     segments, steps = [], []
 
     def close(died):
         if len(steps) >= 8:
+            raws = [s["obs"] for s in steps]
             acts = np.stack([spec.from_mod(s["act"]) for s in steps])
+            if old:
+                for r in raws:
+                    infer_vehicle(r, table)
+                for i in range(1, len(raws)):
+                    v = raws[i].get("vehicle")
+                    if v and not raws[i - 1]["s"]["riding"]:
+                        back = range(i - 1, max(-1, i - 1 - MOUNT_CLICK_LOOKBACK), -1)
+                        if not any(acts[j][8] for j in back):
+                            hit = next((j for j in back if raws[j]["target"][3] == v[0] + 1), None)
+                            if hit is not None:
+                                acts[hit][8] = 1
+                                stats["mount clicks restored"] += 1
             obs, prev = [], spec.NOOP
-            for s, a in zip(steps, acts):
-                obs.append(spec.encode(s["obs"], "play", None, prev))
+            for r, a in zip(raws, acts):
+                obs.append(spec.encode(r, "play", None, prev))
                 prev = a
             w = np.ones(len(steps), np.float32)
             if died:
                 w[-DEATH_BLANK:] = 0
+            # AFK: long runs of the no-op action.
+            idle = np.array([not (a[0] != 1 or a[1] != 1 or a[2] or abs(s["act"]["yaw"]) > 0.5
+                                  or abs(s["act"]["pitch"]) > 0.5 or a[7] or a[8] or a[9:].any())
+                             for a, s in zip(acts, steps)])
+            run = 0
+            for i in range(len(idle) + 1):
+                if i < len(idle) and idle[i]:
+                    run += 1
+                    continue
+                if run >= AFK_STEPS:
+                    w[i - run:i] = 0
+                    stats["AFK steps dropped"] += run
+                run = 0
+            # Build printer: more than one block placed in a step.
+            # The events in snapshot i + 1 are what happened during step i (the last step has none to show).
+            burst = np.array([i + 1 < len(raws) and _placed_count(raws[i], steps[i]["act"], raws[i + 1], table) >= 2
+                              for i in range(len(raws))])
+            printer, n = _windows(burst, PRINTER_PAD)
+            w[printer] = 0
+            stats["printer windows dropped"] += n
+            stats["printer steps dropped"] += int(printer.sum())
+            # Fights count more.
+            fight, n = _windows(np.array([_fighting(r, table) for r in raws]), FIGHT_PAD)
+            w[fight & (w > 0)] *= FIGHT_WEIGHT
+            stats["fight windows"] += n
+            stats["fight steps"] += int((fight & (w > 0)).sum())
             segments.append({"obs": {k: np.stack([o[k] for o in obs]) for k in obs[0]}, "act": acts, "w": w})
         steps.clear()
 
@@ -151,8 +259,9 @@ def main():
     if not files:
         raise SystemExit(f"no recordings in {RECORDINGS}/{args.server}/{args.player}/")
     table_hash, segments = None, []
+    stats = Counter()
     for f in files:
-        h, segs = load_recording(f)
+        h, segs = load_recording(f, stats)
         if table_hash is None:
             table_hash = h
         if h != table_hash:
@@ -165,6 +274,7 @@ def main():
     if not total:
         raise SystemExit("the recordings are too short to learn from")
     print(f"{total} steps ({total * spec.FRAME_SKIP / 20 / 60:.1f} min of play), feature table {table_hash}")
+    print("  " + ", ".join(f"{k}: {v}" for k, v in sorted(stats.items())) if stats else "  nothing filtered")
 
     rng = np.random.default_rng(0)
     # Hold out the last 10% of every part: with few recordings, holding out whole ones wastes too much.

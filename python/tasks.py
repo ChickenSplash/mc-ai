@@ -265,6 +265,62 @@ class StripMine(Task):
             m["distance"], m["depth"] = round(away, 1), round(down, 1)
 
 
+# Enchanted books worth making, by (enchantment, level); any other enchantment on a book is worth
+# ENCHANT_OTHER. A book is worth the sum of its enchantments.
+ENCHANT_VALUE = {("mending", 1): 10.0, ("efficiency", 5): 8.0, ("fortune", 3): 8.0, ("silk_touch", 1): 6.0,
+                 ("protection", 4): 6.0}
+ENCHANT_OTHER = 0.1
+
+
+def book_value(table, stack):
+    """What an item stack [id, count, durability, {enchantments}] is worth to the enchant order:
+    only enchanted books count."""
+    if not stack or not stack[0] or table.item_names[stack[0]] != "enchanted_book" or len(stack) < 4:
+        return 0.0
+    return sum(ENCHANT_VALUE.get((name, level), ENCHANT_OTHER) for name, level in stack[3].items())
+
+
+class EnchantBooks(Task):
+    """Making valuable enchanted books: experience at a farm (the enderman farm), then the
+    enchanting table and the anvil.
+
+    Scored only when the table or the anvil hands a book over (the mod's `enchanted` events), never
+    for holding one, so picking books up or moving them around earns nothing. An anvil's result
+    earns what it is worth above the two books that went into it: combining two Efficiency IV
+    books into Efficiency V earns the difference, and merging two good books into one earns nothing.
+    Experience is guidance: the score is the levels held, so spending them at the table costs a
+    little, which a good book more than pays back.
+
+    No training scenario yet (it needs a world with an enderman farm): for recordings and later.
+    """
+
+    name = "enchant"
+    max_steps = 6000  # 20 minutes of game time
+    PROGRESS = {"enchanted book made (x book value)": 1.0}
+    GUIDANCE = {"per experience level held (up to 30)": 0.1}
+
+    def progress(self, prev, obs, broken):
+        r = 0.0
+        for result, left, right in obs["ev"].get("enchanted", []):
+            gain = book_value(self.table, result) - book_value(self.table, left) - book_value(self.table, right)
+            r += self.PROGRESS["enchanted book made (x book value)"] * max(0.0, gain)
+        return r
+
+    def potential(self, obs):
+        if not obs.get("alive"):
+            return 0.0
+        s = obs["s"]
+        return self.GUIDANCE["per experience level held (up to 30)"] * min(30.0, s["xp_level"] + s.get("xp_progress", 0))
+
+    def metrics(self, prev, obs, parts, m):
+        super().metrics(prev, obs, parts, m)
+        if obs.get("alive"):
+            for result, *_ in obs["ev"].get("enchanted", []):
+                if book_value(self.table, result) >= 1:
+                    m["good_books"] = m.get("good_books", 0) + 1
+            m["xp_level"] = obs["s"]["xp_level"]
+
+
 class Idle(Task):
     """Stand still: what the bot does when told to stop."""
 
@@ -276,4 +332,4 @@ class Play(Task):
     name = "play"
 
 
-TASK_CLASSES = {"mine": StripMine, "idle": Idle, "play": Play}
+TASK_CLASSES = {"mine": StripMine, "enchant": EnchantBooks, "idle": Idle, "play": Play}

@@ -39,6 +39,10 @@ WHEN = {
     "ore item picked up": "each ore item above the most held so far this episode",
     "per block tunnelled away from the start": "the score rises 0.1 per block of horizontal distance from where the episode started",
     "per block below the starting height": "the score falls 0.2 per block below the starting height",
+    "enchanted book made (x book value)": "each book the enchanting table or anvil hands over, times what it is "
+        "worth (" + ", ".join(f"{n.replace('_', ' ')} {l}: {v:g}" for (n, l), v in tasks.ENCHANT_VALUE.items())
+        + f"; any other enchantment {tasks.ENCHANT_OTHER:g}), less what the anvil's two inputs were worth",
+    "per experience level held (up to 30)": "the score rises 0.1 per experience level held, up to 30",
 }
 KIND_INFO = {
     "ore": "ores (the c:ores tag, or a name ending _ore)",
@@ -52,8 +56,8 @@ KIND_INFO = {
 GROUPS = [
     ("The world around it", "#3f7fbf", ["blocks", "light"]),
     ("Its body", "#c0504d", ["self", "dmg", "where", "effect_ids", "effects"]),
-    ("Inventory and menus", "#9b7b2f", ["stack_ids", "stacks", "menu"]),
-    ("What is near and in sight", "#6a8f3a", ["ent_ids", "ent", "target_ids", "target", "tools"]),
+    ("Inventory and menus", "#9b7b2f", ["stack_ids", "stacks", "menu", "enchants", "trade_ids", "trades"]),
+    ("What is near and in sight", "#6a8f3a", ["vehicle_id", "ent_ids", "ent", "target_ids", "target", "tools"]),
     ("Its orders and last move", "#7b5ea7", ["task", "instruction", "goal", "prev_action"]),
 ]
 ACTIONS = {
@@ -71,6 +75,8 @@ ACTIONS = {
     "click": "left, right, shift, swap with hotbar 1 to 9, swap with off hand, throw one, throw stack",
     "drop": "none, drop one, drop the stack",
     "special": "none, close the menu, swap hands (rest reserved)",
+    "button": f"none, or the open menu's choice 1 to {spec.BUTTONS}: a villager's trade, an enchanting table's "
+              "option, a stonecutter's recipe, a loom's pattern",
 }
 
 

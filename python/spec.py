@@ -1,4 +1,4 @@
-"""Snapshot and action spec v2 (docs/spec-v2.md): the one place that turns the mod's JSON into
+"""Snapshot and action spec v3 (docs/spec.md): the one place that turns the mod's JSON into
 network input, and network output into the mod's actions.
 
 Blocks, items, entity types, effects and menus arrive as registry ids. `Table` turns the mod's
@@ -12,7 +12,8 @@ Observation (a dict of float32 arrays):
                                at index 5), axis 1 behind -> ahead (bot at 7), axis 2 left -> right
                                (bot at 7), turned to the nearest cardinal facing.
     light        (2, 11, 15, 15) block light and sky light, 0-1
-    self         (96,)         body state (SELF_NAMES), zero padded
+    self         (96,)         body state (SELF_NAMES), zero padded; riding and the vehicle's velocity
+    vehicle_id   (1,)          what it rides: entity type id + 1, 0 none
     dmg          (16,)         the last damage's kind (DAMAGE_FLAGS)
     where        (8,)          name word ids of the dimension and biome
     effect_ids   (8,)          active effects: effect id + 1
@@ -20,18 +21,26 @@ Observation (a dict of float32 arrays):
     stack_ids    (96,)         item ids: 0-53 the open menu's slots, 54-94 own 41 slots (main 0-35,
                                armour feet->head, off hand), 95 the cursor
     stacks       (96, 20)      present, count share, durability, enchantment levels (ENCHANTS), others
-    menu         (5,)          menu row (0 none, 1 own inventory, 2+ menu id), furnace progress x2, spare
-    ent_ids      (16, 3)       nearest entities within 24 m: type id + 1, held item, dropped item
-    ent          (16, 16)      present, ahead/right/up, velocity, distance, health, health share,
+    menu         (5,)          menu row (0 none, 1 own inventory, 2 a mount's inventory, 3+ menu id),
+                               then up to 4 numbers by menu: furnace progress x2, enchanting costs x3,
+                               anvil cost, villager level
+    enchants     (3, 19)       enchanting table options: present, level cost, hinted enchantment
+    trade_ids    (12, 3)       villager trades in list order: item ids of cost A, cost B, result
+    trades       (12, 23)      present, the three counts, sold out, uses share, result's enchantments
+    ent_ids      (16, 4)       nearest entities within 24 m: type id + 1, held item, dropped item,
+                               villager profession + 1
+    ent          (16, 17)      present, ahead/right/up, velocity, distance, health, health share,
                                line of sight, special (creeper fuse, bow, shield), targeting me,
-                               on fire, baby, dropped count
+                               on fire, baby, dropped count, villager level
     target_ids   (2,)          crosshair: block state id + 1, entity type id + 1
     target       (8,)          crosshair distances, face one-hot
     tools        (9, 3)        per hotbar slot against the crosshair block: break speed, unbreakable, drops
     task         (1,)          what it was told to do (TASKS)
     instruction  (16,)         word ids of a free-text order (reserved, zeros for now)
     goal         (4,)          optional target for the task: ahead/right/up /32, valid
-    prev_action  (14,)         the previous action's indices
+    prev_action  (15,)         the previous action's indices
+
+Recordings from spec v2 (mod 0.4 and 0.5) still encode: what they lack reads as nothing.
 """
 
 import base64
@@ -46,16 +55,17 @@ from pathlib import Path
 import numpy as np
 from gymnasium import spaces
 
-OBS_VERSION = 2
+OBS_VERSION = 3
 FRAME_SKIP = 4  # ticks per step; the recorder uses the same
 TABLES = Path(__file__).resolve().parent.parent / "recordings" / "tables"
 
 # Task ids: add new ones, never renumber.
-TASKS = {"idle": 0, "mine": 1, "goto": 2, "chop": 3, "play": 4}
+TASKS = {"idle": 0, "mine": 1, "goto": 2, "chop": 3, "play": 4, "enchant": 5}
 TASK_VOCAB = 16
 
 GRID = (11, 15, 15)
-N_ENTS, ENT_FEATS = 16, 16
+N_ENTS, ENT_FEATS = 16, 17
+N_TRADES = 12
 N_EFFECTS = 8
 MENU_SLOTS, OWN_SLOTS = 54, 41
 N_STACKS = MENU_SLOTS + OWN_SLOTS + 1
@@ -113,18 +123,22 @@ SELF_NAMES = (
     "since_hurt", "attack_strength", "using", "blocking", "sneaking", "sprinting", "mining", "alive",
     "xp_level", "raining", "thundering", "temperature", "time_sin", "time_cos",
     *(f"slot{i}" for i in range(9)), *(f"mode_{m}" for m in MODES),
+    "riding", "vehicle_ahead", "vehicle_right", "vehicle_up", "xp_progress",
 )
 
 # Actions: one choice per part.
 MOVE = (-1, 0, 1)                                  # forward: back/none/forward; strafe: +1 is left
 TURN = (-60, -25, -10, -4, -1, 0, 1, 4, 10, 25, 60)  # degrees per step, yaw (+ right) and pitch (+ down)
 ACTION_NAMES = ("forward", "strafe", "jump", "sneak", "sprint", "yaw", "pitch",
-                "attack", "use", "hotbar", "slot", "click", "drop", "special")
+                "attack", "use", "hotbar", "slot", "click", "drop", "special", "button")
 # slot: 0 none, 1-54 menu, 55-95 own, 96 outside the window. click: 0 left, 1 right, 2 shift,
 # 3-11 swap with hotbar 1-9, 12 swap with off hand, 13 throw one, 14 throw stack.
 # special: 0 none, 1 close the menu, 2 swap hands, rest reserved.
-ACTION_NVEC = (3, 3, 2, 2, 2, len(TURN), len(TURN), 3, 3, 10, 1 + N_STACKS, 15, 3, 8)
-NOOP = np.array([1, 1, 0, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64)
+# button: 0 none, N + 1 the open menu's choice N (a villager's trade, an enchanting table's option,
+# a stonecutter's recipe, a loom's pattern).
+BUTTONS = 32
+ACTION_NVEC = (3, 3, 2, 2, 2, len(TURN), len(TURN), 3, 3, 10, 1 + N_STACKS, 15, 3, 8, 1 + BUTTONS)
+NOOP = np.array([1, 1, 0, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.int64)
 
 
 def word_ids(name, n=NAME_WORDS):
@@ -153,7 +167,9 @@ class Table:
     items   (items, ITEM_DIM)         by item id (0 = air = empty slot)
     ents    (types + 1, ENT_DIM)      row 0 = none
     effects (effects + 1, EFFECT_DIM) row 0 = none
-    *_words the same rows' name word ids; menus only have words (row 0 none, 1 own inventory).
+    *_words the same rows' name word ids; menus and villager professions only have words
+            (menus: row 0 none, 1 own inventory, 2 a mount's inventory, then id + 3;
+            professions: row 0 none, then by id).
     """
 
     def __init__(self, t, hash_=""):
@@ -232,8 +248,10 @@ class Table:
         self.effects = np.concatenate([np.zeros((1, rows.shape[1]), np.float32), rows])
         self.effect_words = np.asarray([[0] * NAME_WORDS] + [word_ids(nm) for nm in f["names"]], np.int64)
 
-        self.menu_words = np.asarray([[0] * NAME_WORDS, word_ids("inventory")]
+        self.menu_words = np.asarray([[0] * NAME_WORDS, word_ids("inventory"), word_ids("mount_inventory")]
                                      + [word_ids(nm) for nm in t["menus"]["names"]], np.int64)
+        self.profession_words = np.asarray([[0] * NAME_WORDS] + [word_ids(nm) for nm in
+                                            t.get("professions", {}).get("names", [])], np.int64)
 
         assert self.blocks.shape[1] == BLOCK_DIM and self.items.shape[1] == ITEM_DIM
         assert self.ents.shape[1] == ENT_DIM and self.effects.shape[1] == EFFECT_DIM
@@ -265,6 +283,8 @@ ITEM_DIM = 14 + 9 + 4 + 12 * 2 + TAG_ROOM["item"] + BLOCK_DIM
 ENT_DIM = 10 + 8 + TAG_ROOM["entity"]
 EFFECT_DIM = 6
 STACK_FEATS = 3 + len(ENCHANTS) + 1
+ENCH_FEATS = 2 + len(ENCHANTS) + 1
+TRADE_FEATS = 6 + len(ENCHANTS) + 1
 
 
 def observation_space():
@@ -275,7 +295,8 @@ def observation_space():
         "self": box((SELF_DIM,)), "dmg": box((len(DAMAGE_FLAGS),)), "where": box((8,), 0),
         "effect_ids": box((N_EFFECTS,), 0), "effects": box((N_EFFECTS, 2)),
         "stack_ids": box((N_STACKS,), 0), "stacks": box((N_STACKS, STACK_FEATS)), "menu": box((5,)),
-        "ent_ids": box((N_ENTS, 3), 0), "ent": box((N_ENTS, ENT_FEATS)),
+        "enchants": box((3, ENCH_FEATS)), "trade_ids": box((N_TRADES, 3), 0), "trades": box((N_TRADES, TRADE_FEATS)),
+        "vehicle_id": box((1,), 0), "ent_ids": box((N_ENTS, 4), 0), "ent": box((N_ENTS, ENT_FEATS)),
         "target_ids": box((2,), 0), "target": box((8,)), "tools": box((9, 3)),
         "task": box((1,), 0), "instruction": box((16,), 0), "goal": box((4,)),
         "prev_action": box((len(ACTION_NVEC),), 0),
@@ -290,6 +311,15 @@ def empty_obs():
     return {k: np.zeros(s.shape, np.float32) for k, s in observation_space().spaces.items()}
 
 
+def _enchants(out, enchantments):
+    """{name: level} into len(ENCHANTS) + 1 numbers: the known ones by level, the others counted."""
+    for name, level in enchantments.items():
+        if name in ENCHANTS:
+            out[ENCHANTS.index(name)] = level / 5
+        elif name:
+            out[len(ENCHANTS)] += 1
+
+
 def _stack(o, i, st):
     """One item stack [id, count, durability, {enchantments}] into stack slot i."""
     o["stack_ids"][i] = st[0]
@@ -298,11 +328,7 @@ def _stack(o, i, st):
     row = o["stacks"][i]
     row[0], row[1], row[2] = 1, st[1] / 64, st[2]
     if len(st) > 3:
-        for name, level in st[3].items():
-            if name in ENCHANTS:
-                row[3 + ENCHANTS.index(name)] = level / 5
-            else:
-                row[3 + len(ENCHANTS)] += 1
+        _enchants(row[3:], st[3])
 
 
 def encode(raw, task="idle", goal=None, prev_action=NOOP):
@@ -339,7 +365,10 @@ def encode(raw, task="idle", goal=None, prev_action=NOOP):
     slot = [0.0] * 9
     slot[s["slot"]] = 1
     mode = [float(s["mode"] == m) for m in MODES]
-    v = v + slot + mode
+    vehicle = raw.get("vehicle")
+    riding = [float(s.get("riding", vehicle is not None)), *(vehicle[1:4] if vehicle else (0, 0, 0)),
+              s.get("xp_progress", 0)]
+    v = v + slot + mode + riding
     assert len(v) == len(SELF_NAMES)
     o["self"][:len(v)] = v
 
@@ -356,14 +385,30 @@ def encode(raw, task="idle", goal=None, prev_action=NOOP):
     for i, st in enumerate(raw["inv"][:OWN_SLOTS]):
         _stack(o, MENU_SLOTS + i, st)
     _stack(o, CURSOR, raw["cursor"])
-    o["menu"][0] = menu["type"] + 2
-    o["menu"][1:1 + len(menu["data"][:2])] = menu["data"][:2]
+    o["menu"][0] = {-1: 1, -2: 2}.get(menu["type"], menu["type"] + 3)
+    data = menu["data"][:4]
+    o["menu"][1:1 + len(data)] = data
+    for i, (cost, name, level) in enumerate(menu.get("enchants", [])[:3]):
+        if cost > 0:
+            row = o["enchants"][i]
+            row[0], row[1] = 1, cost / 30
+            if name:
+                _enchants(row[2:], {name: level})
+    for i, (a, b, result, sold_out, uses, max_uses) in enumerate(menu.get("trades", [])[:N_TRADES]):
+        o["trade_ids"][i] = (a[0], b[0], result[0])
+        row = o["trades"][i]
+        row[:6] = (1, a[1] / 64, b[1] / 64, result[1] / 64, sold_out, uses / max(1, max_uses))
+        if len(result) > 3:
+            _enchants(row[6:], result[3])
+    if vehicle:
+        o["vehicle_id"][0] = vehicle[0] + 1
 
     for i, e in enumerate(raw["ents"][:N_ENTS]):
-        typ, held, dropped, count, ah, ri, up, va, vr, vu, dist, hp, maxhp, los, special, targeting, fire, baby = e
-        o["ent_ids"][i] = (typ + 1, held, dropped)
+        typ, held, dropped, count, ah, ri, up, va, vr, vu, dist, hp, maxhp, los, special, targeting, fire, baby = e[:18]
+        profession, vlevel = e[18:20] if len(e) >= 20 else (0, 0)
+        o["ent_ids"][i] = (typ + 1, held, dropped, profession)
         o["ent"][i] = (1, ah / 24, ri / 24, up / 24, va, vr, vu, dist / 24, hp / 20, hp / maxhp if maxhp else 0,
-                       los, special, targeting, fire, baby, count / 64)
+                       los, special, targeting, fire, baby, count / 64, vlevel / 5)
 
     bstate, bdist, face, etype, edist = raw["target"]
     o["target_ids"][:] = (bstate, etype)
@@ -381,7 +426,7 @@ def to_mod(action):
     return {
         "forward": MOVE[a[0]], "strafe": MOVE[a[1]], "jump": bool(a[2]), "sneak": bool(a[3]),
         "sprint": bool(a[4]), "yaw": TURN[a[5]], "pitch": TURN[a[6]], "attack": a[7], "use": a[8],
-        "hotbar": a[9], "slot": a[10], "click": a[11], "drop": a[12], "special": a[13],
+        "hotbar": a[9], "slot": a[10], "click": a[11], "drop": a[12], "special": a[13], "button": a[14],
     }
 
 
@@ -393,7 +438,7 @@ def from_mod(act):
         int(act["jump"]), int(act["sneak"]), int(act["sprint"]),
         int(np.abs(turn - act["yaw"]).argmin()), int(np.abs(turn - act["pitch"]).argmin()),
         int(act["attack"]), int(act["use"]), int(act["hotbar"]),
-        int(act["slot"]), int(act["click"]), int(act["drop"]), int(act["special"]),
+        int(act["slot"]), int(act["click"]), int(act["drop"]), int(act["special"]), int(act.get("button", 0)),
     ], dtype=np.int64)
 
 

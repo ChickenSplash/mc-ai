@@ -4,6 +4,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
 
 /**
@@ -16,13 +17,21 @@ import net.minecraft.world.inventory.Slot;
  *
  * <p>Click types: 0 left, 1 right, 2 shift, 3-11 swap with hotbar slot 1-9, 12 swap with off hand,
  * 13 throw one, 14 throw the stack.
+ *
+ * <p>Buttons: a menu's own choices, which aren't slots: a villager's trade N (picked from the list
+ * on the left, which fills the payment slots), an enchanting table's option N, a stonecutter's
+ * recipe N, a loom's pattern N. Action value N + 1, 0 none; up to {@link #BUTTONS}.
  */
 public final class Inputs {
     static final int MENU_SLOTS = 54, OWN_SLOTS = 41, OUTSIDE = 1 + MENU_SLOTS + OWN_SLOTS;
     static final int CLICK_TYPES = 15;
+    static final int BUTTONS = 32;
 
-    /** Input kinds passed to {@link #listener}: a click {slot, type}, a drop {1 one, 2 stack}, a special {code}. */
-    public static final int CLICK = 0, DROP = 1, SPECIAL = 2;
+    /**
+     * Input kinds passed to {@link #listener}: a click {slot, type}, a drop {1 one, 2 stack}, a
+     * special {code}, a button {choice}.
+     */
+    public static final int CLICK = 0, DROP = 1, SPECIAL = 2, BUTTON = 3;
     public static final int SPECIAL_CLOSE = 1, SPECIAL_SWAP_HANDS = 2;
 
     /** Hears what a person does through packets, just before the server acts on it (the recorder). */
@@ -35,8 +44,27 @@ public final class Inputs {
     private Inputs() {
     }
 
+    /** Never throws: a recording problem must not get in the way of the game handling the packet. */
     public static void input(ServerPlayer p, int kind, int a, int b) {
-        if (listener != null) listener.input(p, kind, a, b);
+        if (listener == null) return;
+        try {
+            listener.input(p, kind, a, b);
+        } catch (RuntimeException e) {
+            McAi.LOG.warn("Recording an input of {} failed", p.getGameProfile().name(), e);
+        }
+    }
+
+    /** Presses the open menu's choice {@code n} for the bot, as the game does for a person's packet. */
+    static void button(ServerPlayer p, int n) {
+        AbstractContainerMenu menu = p.containerMenu;
+        if (n < 0 || n >= BUTTONS || menu == p.inventoryMenu || !menu.stillValid(p)) return;
+        if (menu instanceof MerchantMenu m) {
+            if (n >= m.getOffers().size()) return;
+            m.setSelectionHint(n);
+            m.tryMoveItems(n);
+        } else if (menu.clickMenuButton(p, n)) {
+            menu.broadcastChanges();
+        }
     }
 
     /** A click packet's (menu slot number, button, input) as {action slot, click type}, or null if it maps to none. */

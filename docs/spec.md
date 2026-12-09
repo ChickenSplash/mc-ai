@@ -1,6 +1,6 @@
-# Spec v2: what the bot sees and does
+# What the bot sees and does (spec v3)
 
-Status: **built** (mod 0.4.0, 2026-12-09). Replaced spec v1; everything trained on v1 is retired. The exact formats are in `python/spec.py` (docstring) and the mod's Javadoc.
+Status: **spec v3 built** (mod 0.6.0, 2026-12-09), on top of spec v2 (mod 0.4.0, the same day), which replaced spec v1. The exact formats are in `python/spec.py` (docstring) and the mod's Javadoc. What v3 added is listed at the end; spec v2 recordings still load (`bc.py` repairs what they lack).
 
 ## The idea in one paragraph
 
@@ -116,7 +116,20 @@ How a person's actions are read: movement keys, look direction, mining, attackin
 - The network: each table row (facts plus name words) goes through a small shared layer, giving a 16-number vector per block and 32 per item and entity type; the grid's vectors go through the 3D convolutions. About the same size as v1 (6.7M numbers).
 - v1 demos and models are retired (they can't be converted: they only stored categories).
 
-## Not in v2 (possible later)
+## Spec v3 (mod 0.6.0)
+
+Found in the first survival recordings, all in one version:
+
+- **Crash fixed:** mount inventories (horse, donkey, llama, camel, nautilus) have no registered menu type, and asking for it threw, which stopped the survival server twice on 2026-12-09. They are now menu row 2 ("mount inventory"). Every recorder hook now catches its own failures: a snapshot that fails ends that player's file (`{"end":"error"}`), pauses their recording for a minute, and after 20 failures recording switches off; the server never stops for it, and the shutdown always gets to save the world.
+- **Enchanted books** carry their stored enchantments (they recorded as blank books before).
+- **Right-clicking a mob or vehicle** (mounting, boats, carts, shearing, milking, opening a trade) records as a use click.
+- **Riding:** `riding`, the vehicle's velocity and `xp_progress` in the self state, the vehicle's type as `vehicle_id`.
+- **Villagers:** profession (name words, from a new `professions` list in the feature table) and level per villager in the entity list; a trade menu's offers (both costs as priced now, result with its enchantments, sold out, uses) in `trade_ids` and `trades`.
+- **Enchanting table:** its three options (level cost, hinted enchantment and level) in `enchants` and the menu data. **Anvil:** its level cost in the menu data. Each result the table or anvil hands over is an `enchanted` event ([result, left input, right input]), for the enchant order's reward.
+- **A new action part, `button`:** the open menu's choice N: picking a villager's trade (which fills the payment slots), an enchanting table's option, a stonecutter's recipe, a loom's pattern. These are their own packets, not slot clicks, so v2 never saw them.
+- **A new order, `enchant`** (`tasks.EnchantBooks`): rewards in `docs/rewards.html`.
+
+## Not built (possible later)
 
 - A wider, coarser map beyond the 15 × 15 grid (for travel).
 - Picking whole crafting recipes in one action (the recipe book). Crafting works through slot clicks for now.

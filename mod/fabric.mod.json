@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "mc-ai",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "name": "MC AI",
   "description": "Records players as training data for a Minecraft-playing agent (spec v2 snapshots and actions), and on training servers lets a Python agent drive Carpet fake players one step at a time.",
   "license": "MIT",

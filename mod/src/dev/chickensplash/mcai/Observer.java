@@ -16,6 +16,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerPlayerGameMode;
@@ -29,11 +30,18 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.npc.villager.VillagerData;
+import net.minecraft.world.entity.npc.villager.VillagerDataHolder;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
+import net.minecraft.world.inventory.AnvilMenu;
+import net.minecraft.world.inventory.EnchantmentMenu;
+import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
+import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
@@ -54,11 +62,13 @@ import net.minecraft.world.phys.Vec3;
  * visible. Grid cells hold block state id + 1, and 0 where unseen.
  */
 final class Observer {
-    static final int VERSION = 2;
+    static final int VERSION = 3;
     /** Grid: dy from -5 to +5 around the feet, and 7 blocks each way ahead/behind and left/right. */
     static final int DOWN = 5, UP = 5, R = 7;
     static final int H = DOWN + UP + 1, W = 2 * R + 1, N = H * W * W;
-    static final int ENTITY_RANGE = 24, MAX_ENTITIES = 16, MAX_EFFECTS = 8;
+    static final int ENTITY_RANGE = 24, MAX_ENTITIES = 16, MAX_EFFECTS = 8, MAX_TRADES = 12;
+    /** Menu type for a menu with no registered type: a horse's, llama's or other mount's inventory. */
+    static final int MOUNT_MENU = -2;
     static final double REACH = 4.5, ENTITY_REACH = 3.0;
 
     private static final int[] FX = {0, -1, 0, 1}, FZ = {1, 0, -1, 0};
@@ -74,6 +84,8 @@ final class Observer {
         /** Blocks placed since the last snapshot: {state id, x, y, z}. */
         final List<int[]> placed = new ArrayList<>();
         final Set<Long> ownPlaced = new LinkedHashSet<>();
+        /** Results an enchanting table or anvil handed over since the last snapshot: [result, left, right]. */
+        final List<JsonArray> enchanted = new ArrayList<>();
         int hurt;
         int prevHurtTime;
         int sinceHurt = 10_000;
@@ -107,7 +119,16 @@ final class Observer {
             }
         }
 
+        void enchanted(ItemStack result, ItemStack left, ItemStack right) {
+            JsonArray e = new JsonArray();
+            e.add(stack(result));
+            e.add(stack(left));
+            e.add(stack(right));
+            enchanted.add(e);
+        }
+
         void reset() {
+            enchanted.clear();
             broken.clear();
             own.clear();
             placed.clear();
@@ -144,6 +165,17 @@ final class Observer {
         Vec3 v = p.getDeltaMovement();
         o.add("vel", vec(v.x * ax + v.z * az, v.x * rx + v.z * rz, v.y));
         o.add("s", self(p, level, track));
+        Entity vehicle = p.getVehicle();
+        if (vehicle != null) {
+            // What the player rides, and how it moves (the player's own vel stays near 0 meanwhile).
+            Vec3 vv = vehicle.getDeltaMovement();
+            JsonArray j = new JsonArray();
+            j.add(BuiltInRegistries.ENTITY_TYPE.getId(vehicle.getType()));
+            j.add(Table.r3(vv.x * ax + vv.z * az));
+            j.add(Table.r3(vv.x * rx + vv.z * rz));
+            j.add(Table.r3(vv.y));
+            o.add("vehicle", j);
+        }
         o.add("dmg", track.lastDamage == null ? new JsonArray() : damage(track.lastDamage));
         o.add("effects", effects(p));
         grid(o, p, level, facing);
@@ -186,6 +218,8 @@ final class Observer {
         s.addProperty("flying", p.getAbilities().flying);
         s.addProperty("slot", p.getInventory().getSelectedSlot());
         s.addProperty("xp_level", p.experienceLevel);
+        s.addProperty("xp_progress", Table.r3(p.experienceProgress));
+        s.addProperty("riding", p.isPassenger());
         s.addProperty("mode", p.gameMode().getName());
         s.addProperty("time", level.getOverworldClockTime() % 24000);
         s.addProperty("raining", level.isRaining());
@@ -237,6 +271,10 @@ final class Observer {
         }
         track.placed.clear();
         ev.add("placed", placed);
+        JsonArray enchanted = new JsonArray();
+        track.enchanted.forEach(enchanted::add);
+        track.enchanted.clear();
+        ev.add("enchanted", enchanted);
         ev.addProperty("hurt", track.hurt);
         track.hurt = 0;
         return ev;
@@ -322,13 +360,23 @@ final class Observer {
     }
 
     /**
-     * The open menu's own slots (action slots 1-54): {type: menu id, or -1 for the player's own
-     * inventory screen with its 2x2 crafting grid; slots; data: furnace progress}.
+     * The open menu's own slots (action slots 1-54).
+     * <ul>
+     *   <li>type: menu id; -1 the player's own inventory screen with its 2x2 crafting grid; -2
+     *       ({@link #MOUNT_MENU}) a mount's inventory, which has no registered type.
+     *   <li>slots: its own slots as stacks.
+     *   <li>data, up to 4 numbers, roughly 0-1: furnace [cooking, fuel left]; enchanting table
+     *       [level cost of options 1-3 / 30]; anvil [XP level cost / 40]; villager [its level / 5].
+     *   <li>enchants (enchanting table): per option, [level cost, hinted enchantment, its level],
+     *       cost 0 where there is no option.
+     *   <li>trades (villager or wandering trader, up to 12, in the list's order): [cost A, cost B,
+     *       result, sold out, uses, max uses], the costs as currently priced.
+     * </ul>
      */
     private static JsonObject menu(ServerPlayer p) {
         AbstractContainerMenu m = p.containerMenu;
         JsonObject o = new JsonObject();
-        o.addProperty("type", m == p.inventoryMenu ? -1 : BuiltInRegistries.MENU.getId(m.getType()));
+        o.addProperty("type", menuType(p, m));
         JsonArray slots = new JsonArray();
         for (Slot s : m.slots)
             if (!Inputs.own(p, s) && slots.size() < Inputs.MENU_SLOTS) slots.add(stack(s.getItem()));
@@ -337,12 +385,57 @@ final class Observer {
         if (m instanceof AbstractFurnaceMenu f) {
             data.add(Table.r3(f.getBurnProgress()));
             data.add(Table.r3(f.getLitProgress()));
+        } else if (m instanceof EnchantmentMenu e) {
+            JsonArray offers = new JsonArray();
+            var enchantments = p.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT).asHolderIdMap();
+            for (int i = 0; i < 3; i++) {
+                data.add(Table.r3(e.costs[i] / 30.0));
+                JsonArray j = new JsonArray();
+                j.add(e.costs[i]);
+                Holder<Enchantment> clue = e.enchantClue[i] >= 0 ? enchantments.byId(e.enchantClue[i]) : null;
+                j.add(clue == null ? "" : clue.unwrapKey().map(k -> Table.key(k.identifier())).orElse(""));
+                j.add(Math.max(0, e.levelClue[i]));
+                offers.add(j);
+            }
+            o.add("enchants", offers);
+        } else if (m instanceof AnvilMenu a) {
+            data.add(Table.r3(a.getCost() / 40.0));
+        } else if (m instanceof MerchantMenu mm) {
+            data.add(Table.r3(mm.getTraderLevel() / 5.0));
+            JsonArray trades = new JsonArray();
+            for (MerchantOffer offer : mm.getOffers()) {
+                if (trades.size() >= MAX_TRADES) break;
+                JsonArray t = new JsonArray();
+                t.add(stack(offer.getCostA()));
+                t.add(stack(offer.getCostB()));
+                t.add(stack(offer.getResult()));
+                t.add(offer.isOutOfStock() ? 1 : 0);
+                t.add(offer.getUses());
+                t.add(offer.getMaxUses());
+                trades.add(t);
+            }
+            o.add("trades", trades);
         }
         o.add("data", data);
         return o;
     }
 
-    /** [item id, count, durability left 0-1 (1 if it has none)] plus {enchantment: level} if any. */
+    /** The menu's registry id, -1 for the player's own inventory, -2 for one with no type. */
+    static int menuType(ServerPlayer p, AbstractContainerMenu m) {
+        if (m == p.inventoryMenu) return -1;
+        try {
+            return BuiltInRegistries.MENU.getId(m.getType());
+        } catch (UnsupportedOperationException e) {
+            // Mount inventories (horse, donkey, llama, camel, nautilus) are made without a type,
+            // and the game throws rather than return null.
+            return MOUNT_MENU;
+        }
+    }
+
+    /**
+     * [item id, count, durability left 0-1 (1 if it has none)] plus {enchantment: level} if any:
+     * those on the item and, for an enchanted book, those stored in it.
+     */
     static JsonArray stack(ItemStack st) {
         JsonArray a = new JsonArray();
         a.add(BuiltInRegistries.ITEM.getId(st.getItem()));
@@ -350,10 +443,12 @@ final class Observer {
         a.add(st.isDamageableItem() && st.getMaxDamage() > 0
                 ? Table.r3(1f - (float) st.getDamageValue() / st.getMaxDamage()) : 1f);
         ItemEnchantments ench = st.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
-        if (!ench.isEmpty()) {
+        ItemEnchantments stored = st.getOrDefault(DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY);
+        if (!ench.isEmpty() || !stored.isEmpty()) {
             JsonObject e = new JsonObject();
-            for (var entry : ench.entrySet())
-                e.addProperty(entry.getKey().unwrapKey().map(k -> Table.key(k.identifier())).orElse(""), entry.getIntValue());
+            for (ItemEnchantments set : List.of(ench, stored))
+                for (var entry : set.entrySet())
+                    e.addProperty(entry.getKey().unwrapKey().map(k -> Table.key(k.identifier())).orElse(""), entry.getIntValue());
             a.add(e);
         }
         return a;
@@ -362,7 +457,7 @@ final class Observer {
     /**
      * Nearest entities: [type id, held item id, dropped item id, dropped count, ahead, right, up,
      * vel ahead, vel right, vel up, distance, health, max health, line of sight, special,
-     * targeting me, on fire, baby].
+     * targeting me, on fire, baby, villager profession id + 1 (0 none), villager level (0 none)].
      */
     private static JsonArray entities(ServerPlayer p, ServerLevel level, double ax, double az, double rx, double rz) {
         AABB box = p.getBoundingBox().inflate(ENTITY_RANGE);
@@ -395,6 +490,9 @@ final class Observer {
             j.add(e instanceof Mob m && m.getTarget() == p ? 1 : 0);
             j.add(e.isOnFire() ? 1 : 0);
             j.add(le != null && le.isBaby() ? 1 : 0);
+            VillagerData vd = e instanceof VillagerDataHolder h ? h.getVillagerData() : null;
+            j.add(vd != null ? BuiltInRegistries.VILLAGER_PROFESSION.getId(vd.profession().value()) + 1 : 0);
+            j.add(vd != null ? vd.level() : 0);
             out.add(j);
         }
         return out;

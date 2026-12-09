@@ -1,11 +1,14 @@
 package dev.chickensplash.mcai.mixin;
 
 import dev.chickensplash.mcai.Inputs;
+import net.minecraft.network.protocol.game.ServerboundContainerButtonClickPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.inventory.MerchantMenu;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -14,7 +17,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Passes on what a person does through packets the server otherwise only acts on (menu clicks,
- * closing a menu, dropping items, swapping hands) to the recorder, before the server acts on it. Each handler runs twice
+ * closing a menu, dropping items, swapping hands, picking a trade, pressing a menu's button) to the recorder, before the server acts on it. Each handler runs twice
  * (first on the network thread, which hands it to the server thread), so only the server-thread
  * call counts.
  */
@@ -47,5 +50,18 @@ abstract class PacketListenerMixin {
             default -> {
             }
         }
+    }
+
+    @Inject(method = "handleSelectTrade", at = @At("HEAD"))
+    private void mcai$trade(ServerboundSelectTradePacket packet, CallbackInfo ci) {
+        if (!player.level().getServer().isSameThread()) return;
+        if (player.containerMenu instanceof MerchantMenu) Inputs.input(player, Inputs.BUTTON, packet.getItem(), 0);
+    }
+
+    @Inject(method = "handleContainerButtonClick", at = @At("HEAD"))
+    private void mcai$button(ServerboundContainerButtonClickPacket packet, CallbackInfo ci) {
+        if (!player.level().getServer().isSameThread()) return;
+        if (packet.containerId() != player.containerMenu.containerId) return;
+        Inputs.input(player, Inputs.BUTTON, packet.buttonId(), 0);
     }
 }

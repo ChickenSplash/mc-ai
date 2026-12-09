@@ -51,7 +51,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
  * The feature table (spec v2): plain facts about every block state, item, entity type, status
- * effect and menu type in this game version, taken from the game's own registries and tags. The
+ * effect, menu type and villager profession in this game version, taken from the game's own registries and tags. The
  * snapshots only carry numeric ids; Python looks the facts up here and turns them into features,
  * so nothing about blocks or items is hand-written and new content arrives already described.
  *
@@ -85,6 +85,10 @@ final class Table {
         JsonObject menus = new JsonObject();
         menus.add("names", strings(BuiltInRegistries.MENU.stream().map(m -> key(BuiltInRegistries.MENU.getKey(m)))));
         t.add("menus", menus);
+        JsonObject professions = new JsonObject();
+        professions.add("names", strings(BuiltInRegistries.VILLAGER_PROFESSION.stream()
+                .map(v -> key(BuiltInRegistries.VILLAGER_PROFESSION.getKey(v)))));
+        t.add("professions", professions);
 
         String json = t.toString();
         String hash;

@@ -3,7 +3,9 @@
     observation ─┬─ blocks (rows) + light ── 3D convolutions ─────────┐
                  ├─ 96 item stacks (rows) ─── shared MLP, pooled + own ┤
                  ├─ entities (rows) ───────── shared MLP, max + mean ──┤
-                 ├─ effects, damage, where, menu, crosshair, tools ────┼─ linear 512 ─ LSTM 512 ─┬─ actions
+                 ├─ villager trades (rows) ── shared MLP, max ─────────┤
+                 ├─ effects, damage, where, menu, enchanting options,  │
+                 │  vehicle, crosshair, tools ─────────────────────────┼─ linear 512 ─ LSTM 512 ─┬─ actions
                  ├─ task, instruction, goal, previous action ──────────┤                        └─ value
                  └─ self ─────────────────────────────── linear ───────┘
 
@@ -51,8 +53,10 @@ class McExtractor(BaseFeaturesExtractor):
         self.grid_fc = mlp(n_conv, 256)
         self.stack_mlp = nn.Sequential(mlp(ROW + spec.STACK_FEATS + 3, 64), mlp(64, 64))
         self.own_fc = mlp(spec.OWN_SLOTS * 64 + 64, 192)       # own slots keep their places
-        self.ent_mlp = nn.Sequential(mlp(ROW * 3 + spec.ENT_FEATS, 64), mlp(64, 64))
+        self.ent_mlp = nn.Sequential(mlp(ROW * 3 + 32 + spec.ENT_FEATS, 64), mlp(64, 64))  # + profession words
+        self.trade_mlp = nn.Sequential(mlp(ROW * 3 + spec.TRADE_FEATS, 64), mlp(64, 64))
         n_misc = (16 + 2 + len(spec.DAMAGE_FLAGS) + 32 + 32 + 4      # effects, damage, where, menu
+                  + 3 * spec.ENCH_FEATS + 64 + ROW                   # enchanting options, trades, vehicle
                   + CELL + ROW + 8 + 9 * 3                           # crosshair, tools
                   + 16 + 32 + 4)                                     # task, instruction, goal
         self.misc_fc = mlp(n_misc, 128)
@@ -68,13 +72,13 @@ class McExtractor(BaseFeaturesExtractor):
         where[spec.CURSOR, 2] = 1
         self.register_buffer("stack_where", where)
         for name in ("t_blocks", "t_block_words", "t_items", "t_item_words", "t_ents", "t_ent_words",
-                     "t_effects", "t_effect_words", "t_menu_words"):
+                     "t_effects", "t_effect_words", "t_menu_words", "t_profession_words"):
             self.register_buffer(name, torch.zeros(0), persistent=False)
 
     def set_table(self, table):
         dev = self.act_offsets.device
         for name in ("blocks", "block_words", "items", "item_words", "ents", "ent_words",
-                     "effects", "effect_words", "menu_words"):
+                     "effects", "effect_words", "menu_words", "profession_words"):
             setattr(self, "t_" + name, torch.as_tensor(getattr(table, name), device=dev))
 
     def _rows(self, feats, words, enc):
@@ -99,8 +103,9 @@ class McExtractor(BaseFeaturesExtractor):
         inv = self.own_fc(torch.cat([own, st[:, :spec.MENU_SLOTS].max(1).values + st[:, spec.CURSOR]], dim=-1))
 
         ids = o["ent_ids"]
+        prof = self.words(self.t_profession_words[clamp(ids[..., 3], self.t_profession_words)].reshape(-1, spec.NAME_WORDS))
         ent = torch.cat([ents[clamp(ids[..., 0], ents)], items[clamp(ids[..., 1], items)],
-                         items[clamp(ids[..., 2], items)], o["ent"]], dim=-1)
+                         items[clamp(ids[..., 2], items)], prof.reshape(b, spec.N_ENTS, -1), o["ent"]], dim=-1)
         present = o["ent"][..., :1]
         ent = self.ent_mlp(ent) * present
         ent = torch.cat([ent.max(1).values, ent.sum(1) / present.sum(1).clamp(min=1)], dim=-1)
@@ -109,9 +114,15 @@ class McExtractor(BaseFeaturesExtractor):
         eff_present = (o["effect_ids"] > 0).float().unsqueeze(-1)
         eff = torch.cat([(eff * eff_present).max(1).values, (o["effects"] * eff_present).sum(1)], dim=-1)
         menu = self.words(self.t_menu_words[clamp(o["menu"][:, 0], self.t_menu_words)])
+        tid = o["trade_ids"]
+        trades = torch.cat([items[clamp(tid[..., 0], items)], items[clamp(tid[..., 1], items)],
+                            items[clamp(tid[..., 2], items)], o["trades"]], dim=-1)
+        trades = (self.trade_mlp(trades) * o["trades"][..., :1]).max(1).values
+        vehicle = ents[clamp(o["vehicle_id"][:, 0], ents)]
         t = o["target_ids"]
         misc = torch.cat([
             eff, o["dmg"], self.words(o["where"].long()), menu, o["menu"][:, 1:],
+            o["enchants"].reshape(b, -1), trades, vehicle,
             blocks[clamp(t[:, 0], blocks)], ents[clamp(t[:, 1], ents)], o["target"], o["tools"].reshape(b, -1),
             self.task_emb(o["task"][:, 0].long()), self.words(o["instruction"].long()), o["goal"],
         ], dim=-1)

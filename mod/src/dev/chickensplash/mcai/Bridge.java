@@ -60,7 +60,8 @@ import net.minecraft.world.phys.Vec3;
  * {@code attack} and {@code use} (0 release, 1 click, 2 hold: hold attack to mine, hold use to
  * raise the shield or eat), {@code hotbar} (0 keep, 1-9 select), {@code slot} and {@code click}
  * (a menu click, see {@link Inputs}), {@code drop} (0 none, 1 one, 2 the stack), {@code special}
- * (0 nothing, 1 close the menu, 2 swap hands).
+ * (0 nothing, 1 close the menu, 2 swap hands), {@code button} (0 none, N+1 the menu's choice N: a
+ * villager's trade N, an enchanting table's option N, a stonecutter's recipe N...).
  *
  * <p>A bot never really dies, as respawning would hold up every other bot for several ticks:
  * its death is cancelled, it stops acting and reports {@code "alive":false} until it is reset.
@@ -390,6 +391,8 @@ final class Bridge {
         int special = (int) num(a, "special");
         if (special == Inputs.SPECIAL_CLOSE && bot.containerMenu != bot.inventoryMenu) bot.closeContainer();
         if (special == Inputs.SPECIAL_SWAP_HANDS) pack.start(ActionType.SWAP_HANDS, Action.once());
+        int button = (int) num(a, "button");
+        if (button > 0) Inputs.button(bot, button - 1);
     }
 
     /** 0 release, 1 click once, 2 hold (started once and kept going). Returns whether it is now held. */

@@ -11,7 +11,7 @@ One network does everything: you tell it what to do (`bot mine` in chat), and th
 ## Layout
 
 - `docs/rewards.html`: **every reward and cost per order, and what the bot sees and does**, generated from the code (open it in a browser; `uv run make_docs.py` in `python/` rebuilds it).
-- `docs/spec-v2.md`: the spec v2 design in plain words.
+- `docs/spec.md`: what the bot sees and does, in plain words (spec v3, and what changed from v2).
 - `mod/`: the **mc-ai** Fabric server mod. Build with `mod/build.sh` (javac in Docker against the server's jars, no Gradle). Set up by environment variables (`McAi.java`):
   - `MC_AI_DATA` (default `/mc-ai`, mounted from `recordings/`): feature tables and recordings.
   - `MC_AI_RECORD=true` and `MC_AI_SERVER=<name>`: record every real player, all the time (play servers).
@@ -23,7 +23,7 @@ One network does everything: you tell it what to do (`bot mine` in chat), and th
   - `spec.py`: snapshot and action format, and `Table` (feature table to feature rows).
   - `model.py`: the network (looks ids up in the table) and PPO settings. `tasks.py`: per task, how episodes start, the reward (four sources: survival, progress, side effects, guidance) and when they end. `make_docs.py`: writes `docs/rewards.html`.
   - `mc_env.py`: `MultiBotVecEnv` (every bot on every server as one vectorised env) and `MinecraftEnv` (one bot).
-  - `bc.py`: behaviour cloning from recordings. `train.py`: RL, learning while playing (docstring). `play.py`: watch a model and give orders. `check_env.py`: a scripted tunnelling bot that prints what it sees.
+  - `bc.py`: behaviour cloning from recordings (drops AFK and build-printer stretches, weights fights 6 times, repairs spec v2 recordings: docstring). `train.py`: RL, learning while playing (docstring). `play.py`: watch a model and give orders. `check_env.py`: a scripted tunnelling bot that prints what it sees.
 - `recordings/`: `tables/<hash>.json.gz` (feature tables, written by the servers) and `<server>/<player>/<time>.jsonl.gz` (recorded play).
 - `models/agent/`: `bc.zip`, `latest.zip` and checkpoints. `runs/`: TensorBoard logs.
 
@@ -54,7 +54,7 @@ uv run check_env.py                                 # a scripted bot tunnels on 
 
 Any Fabric 26.3 server with Fabric API can record (no Carpet needed). Here the survival server `~/Games/EEG-Season-8` (`MC_AI_SERVER: survival`) and the creative server `~/Games/EEG-Season-8-Creative` (`creative`) do:
 
-1. Copy `mod/build/jar/mc-ai-<version>.jar` into the server's `data/mods/` (and delete any older `mc-ai-*.jar` there).
+1. Copy `mod/build/jar/mc-ai-<version>.jar` into the server's `data/mods/` (and delete any older `mc-ai-*.jar` there). Kick everyone before stopping a server still on 0.5.0 or older: their shutdown can fail on a player with a mount's inventory open, and then the world isn't saved.
 2. In its `compose.yaml`: `MC_AI_RECORD: "true"`, `MC_AI_SERVER: <name>`, and the volume `~/Projects/Games/mc-ai/recordings:/mc-ai`.
 3. Recreate it (`docker compose up -d --wait`). Recordings appear in `recordings/<name>/<player>/` as people play: a new file per session and every hour.
 
@@ -94,20 +94,12 @@ Detached training: `setsid nohup uv run python -W ignore train.py --resume > ../
 1. **Done 2026-12-05:** plumbing. Random agent, lockstep confirmed.
 2. **Done 2026-12-05:** walk to a gold block with PPO.
 3. **2026-12-08:** spec v1: strip mining from 14 minutes of demos, then RL to about 2M steps. Retired for v2 (the models and demos were deleted: v2 can't use them).
-4. **In progress (2026-12-09):** spec v2: things described by their properties, menu actions, every player recorded on a play server, and the reward rebuilt as four sources (survival, progress, side effects, guidance) with block placements recorded (mod 0.5.0). Next: collect recordings, behaviour cloning on them, then RL.
+4. **Done 2026-12-09:** spec v2: things described by their properties, menu actions, every player recorded on a play server, and the reward rebuilt as four sources (survival, progress, side effects, guidance) with block placements recorded (mod 0.5.0).
+5. **In progress (2026-12-09):** spec v3 (mod 0.6.0, `docs/spec.md`): the survival crash fixed and recording made unable to stop the server, riding, mob clicks, villager trading, enchanting and anvils, the `button` action, the `enchant` order, and the `bc.py` filters. On survival since 2026-12-09 17:22; the creative server is still on 0.4.1 until its next restart. Next: collect recordings, behaviour cloning on them, then RL.
 
-## Next batch of changes (agreed 2026-12-09, to do in one go when the play servers are empty)
+## Data to record on purpose
 
-Found in the first survival recordings. One new mod version plus a spec update; install on survival and creative together with 0.5.0's placement events (they are still on 0.4.1).
-
-- **Bug, fix first:** enchanted books record as blank books (`Observer.stack` reads `ENCHANTMENTS`; books keep theirs in `STORED_ENCHANTMENTS`). Lost for good until fixed.
-- **Right-clicking a mob or vehicle** (mounting, boats, carts, shearing, milking, opening a trade) records `use: 0` unless an item is used up: record it as use.
-- **Riding:** add riding, the vehicle's type and its speed to the self state (today it's only a mount in the entity list, and `vel` reads ~0 while riding). Covers horses, pigs, striders, camels, happy ghasts, boats, minecarts.
-- **Villager trading:** the offers in the open-menu section (costs, result, sold out, locked), profession and level per villager, and a "pick trade N" action (the click on the left list isn't recorded today).
-- **Enchanting table:** its three offers (level cost, hinted enchantment) in the menu data, and a "pick option N" action (that click isn't recorded today). Anvil: its XP cost in the menu data.
-- **An "enchant books" order:** XP at the enderman farm, then table and anvil. Reward from a value table (Efficiency V, Fortune III, Silk Touch, Protection IV, Mending high; the rest near zero), scored when the table or anvil hands over the result, not for holding a book; XP gained as guidance.
-- **`bc.py` data loader:** drop AFK and build-printer frames; drop or repair mislabelled frames in old recordings (a mount appearing with no click: set use on the frame whose crosshair was on it; a riding flag from the entity that moves with the player); extra weight (5 to 10 times, capped) for fight windows: a hostile targeting the player or a creeper's fuse running, a few seconds either side; report how many windows each run uses.
-- **Data to record on purpose:** strip mining, fights, enchanting at the enderman farm.
+Strip mining, fights, and enchanting at the enderman farm (for the `enchant` order).
 
 ## Ideas not built yet
 
@@ -115,6 +107,7 @@ Found in the first survival recordings. One new mod version plus a spec update; 
 - **More metrics:** time on bedrock, torches placed, lava deaths.
 - **Recordings in RL:** a cloning loss alongside PPO, so new recordings keep helping.
 - **Less VRAM if ever needed:** mixed precision (bf16) and gradient accumulation before any CPU training.
+- **An RL scenario for `enchant`:** a training world with an enderman farm, enchanting table and anvil.
 - **Speed:** let each server step at its own pace instead of all waiting for the slowest.
 - **A pull towards human play during RL:** a penalty for drifting far from the copied model, once there are hours of recordings.
 - **A hard rule for real worlds:** the mod refuses to let a bot break player-made blocks, or anything outside a set area, for when a bot first plays in your own world.
