@@ -54,10 +54,10 @@ final class Scenario {
         List<String> items = KITS.get(kit);
         if (items == null) return;
         String name = p.getGameProfile().name();
-        Gym.run(server, "clear " + name);
+        McAi.run(server, "clear " + name);
         for (String it : items) {
             String[] parts = it.split(" ");
-            Gym.run(server, "item replace entity " + name + " " + parts[0] + " with " + parts[1]
+            McAi.run(server, "item replace entity " + name + " " + parts[0] + " with " + parts[1]
                     + (parts.length > 2 ? " " + parts[2] : ""));
         }
         p.getInventory().setSelectedSlot(0);

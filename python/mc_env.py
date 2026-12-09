@@ -1,4 +1,4 @@
-"""Environments for the mc-ai-gym mod: one step = one action per bot, then spec.FRAME_SKIP ticks.
+"""Environments for the mc-ai mod: one step = one action per bot, then spec.FRAME_SKIP ticks.
 
 - `MultiBotVecEnv`: for training. Several servers, several bots on each, all stepped together:
   the step goes out to every server before any reply is read, so the servers work in parallel,
@@ -60,9 +60,12 @@ class BotServer:
     def __init__(self, port, n_bots, make_task, tick_rate):
         self.port = port
         self.bridge = Bridge(port=port)
-        self.bridge.call({"cmd": "config", "bots": n_bots, "frame_skip": spec.FRAME_SKIP, "tick_rate": tick_rate})
+        reply = self.bridge.call({"cmd": "config", "bots": n_bots, "frame_skip": spec.FRAME_SKIP, "tick_rate": tick_rate})
+        self.table = spec.Table.load(reply["table"])
         self.n = n_bots
         self.tasks = [make_task() for _ in range(n_bots)]
+        for t in self.tasks:
+            t.table = self.table
         self.raw = [None] * n_bots
         self.prev_action = np.tile(spec.NOOP, (n_bots, 1))
         self.steps = np.zeros(n_bots, np.int64)
@@ -78,6 +81,7 @@ class BotServer:
     def finish_reset(self, bots):
         for i, raw in zip(bots, self.bridge.recv()["obs"]):
             self.raw[i] = raw
+            self.tasks[i].start(raw)
             self.prev_action[i] = spec.NOOP
             self.steps[i] = 0
             self.returns[i] = 0.0
@@ -99,8 +103,9 @@ class BotServer:
             self.prev_action[i] = actions[i]
             self.steps[i] += 1
             task = self.tasks[i]
-            r = task.reward(prev, raw)
-            task.metrics(prev, raw, self.metrics[i])
+            parts = task.rewards(prev, raw)
+            r = sum(parts.values())
+            task.metrics(prev, raw, parts, self.metrics[i])
             self.last_reward[i] = r
             self.returns[i] += r
             term = task.done(raw)
@@ -119,9 +124,10 @@ def _stack(server):
 
 
 def _server_worker(conn, port, n_bots, make_task, tick_rate):
-    """One process per server: talks to it and turns its replies into arrays, so the eight
+    """One process per server: talks to it and turns its replies into arrays, so the
     servers' replies are decoded at the same time instead of one after another."""
     server = BotServer(port, n_bots, make_task, tick_rate)
+    conn.send(server.table.hash)
     everyone = list(range(n_bots))
     try:
         while True:
@@ -171,6 +177,10 @@ class MultiBotVecEnv(VecEnv):
             child.close()
             self.conns.append(parent)
             self.procs.append(proc)
+        hashes = {c.recv() for c in self.conns}
+        if len(hashes) != 1:
+            raise RuntimeError(f"the servers run different game versions (feature tables {hashes})")
+        self.table = spec.Table.load(hashes.pop())
         super().__init__(len(ports) * bots_per_server, spec.observation_space(), spec.action_space())
         self.actions = None
 
@@ -236,6 +246,7 @@ class MinecraftEnv(gym.Env):
         self.action_space = spec.action_space()
 
     task = property(lambda self: self.server.tasks[0])
+    table = property(lambda self: self.server.table)
     raw = property(lambda self: self.server.raw[0])
     chat = property(lambda self: self.server.chat)
     steps = property(lambda self: int(self.server.steps[0]))
@@ -243,6 +254,7 @@ class MinecraftEnv(gym.Env):
 
     def set_task(self, task: Task):
         """Switch task mid-episode (play.py does this when told to in chat)."""
+        task.table = self.server.table
         self.server.tasks[0] = task
 
     def reset_time_limit(self):

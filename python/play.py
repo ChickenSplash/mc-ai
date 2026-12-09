@@ -1,9 +1,9 @@
 """Run the newest model on one training server at normal speed, and take orders in chat.
 
-    uv run play.py [--model ../models/agent/latest.zip] [--port 5571] [--deterministic]
+    uv run play.py [--model ../models/agent/latest.zip] [--port 5570] [--deterministic]
 
-By default it uses the last training server, mc-ai-16 (bridge 5571): train with `--servers 15` to
-leave it free, or stop training. Join localhost:25583 ("Bot Training 16") and type in chat:
+By default it uses the last training server, mc-ai-16 (bridge 5570): train with `--servers 15` to
+leave it free, or stop training. Join localhost:25582 ("Bot Training 16") and type in chat:
     bot mine     strip mine (starts at a fresh underground spot)
     bot stop     stand still
 It starts on `mine`, picks up each new save from train.py when it next dies or is reset, and
@@ -20,6 +20,7 @@ from sb3_contrib import RecurrentPPO
 
 import spec
 from mc_env import MinecraftEnv
+from model import attach_table
 from tasks import Idle, StripMine
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,7 +35,7 @@ def newest(paths):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", type=Path)
-    ap.add_argument("--port", type=int, default=5571)
+    ap.add_argument("--port", type=int, default=5570)
     ap.add_argument("--tick-rate", type=float, default=20)
     ap.add_argument("--deterministic", action="store_true", help="always take the most likely action")
     args = ap.parse_args()
@@ -53,6 +54,7 @@ def main():
         path = newest(candidates)
         if path != loaded_path or path.stat().st_mtime != loaded_time:
             model = RecurrentPPO.load(path, device="cpu")
+            attach_table(model, env.table)
             loaded_path, loaded_time = path, path.stat().st_mtime
             print(f"loaded {path.name} from {datetime.fromtimestamp(loaded_time):%H:%M:%S} ({model.num_timesteps} RL steps)")
 

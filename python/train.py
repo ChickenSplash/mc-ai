@@ -14,13 +14,16 @@ the ones that played it, which PPO's clipping copes with (as in asynchronous PPO
 
 Saves models/agent/latest.zip after every update (play.py picks it up), a numbered checkpoint
 every 1M steps, and TensorBoard logs in runs/ (`uv run tensorboard --logdir ../runs`): besides
-the reward, the mine/* graphs count blocks, ores, hurts and deaths per episode, and
-time/waiting_for_learner_seconds shows whether the bots ever had to wait for learning.
+the reward, reward/* splits each episode's reward by source (survival, progress, side_effects,
+guidance), the mine/* graphs count blocks, ores, distance, depth, hurts and deaths, and
+time/waiting_for_learner_seconds shows whether the bots ever had to wait for learning. gpu/ shows
+how hard the GPU works (busy %), the whole card's memory (desktop included) and training's own peak.
 """
 
 import argparse
 import copy
 import signal
+import subprocess
 import threading
 import time
 from collections import defaultdict
@@ -35,16 +38,53 @@ from stable_baselines3.common.utils import safe_mean
 from stable_baselines3.common.vec_env import VecMonitor
 
 from mc_env import MultiBotVecEnv
-from model import PPO_KWARGS, make_model
+from model import PPO_KWARGS, attach_table, make_model
 from tasks import StripMine
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = ROOT / "models" / "agent"
 RUNS = ROOT / "runs"
 # Bridge ports of the training servers in server/compose.yaml. With --servers 15 the last one
-# (mc-ai-16, bridge 5571, game 25583) stays free for play.py or recording.
-PORTS = [5555, *range(5557, 5572)]
+# (mc-ai-16, bridge 5570, game 25582) stays free for play.py.
+PORTS = list(range(5555, 5571))
 CHECKPOINT_EVERY = 1_000_000
+
+
+class GpuWatch(threading.Thread):
+    """Samples the GPU once a second (nvidia-smi: busy % and the whole card's memory, desktop
+    included) for the gpu/ graphs; one mean and peak per update. Off without an NVIDIA GPU."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.samples, self.lock = [], threading.Lock()
+        self.ok = torch.cuda.is_available()
+
+    def run(self):
+        while self.ok:
+            try:
+                out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+                                      "--format=csv,noheader,nounits", "-i", str(torch.cuda.current_device())],
+                                     capture_output=True, text=True, timeout=5).stdout
+                busy, used = (float(x) for x in out.split(","))
+                with self.lock:
+                    self.samples.append((busy, used))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.ok = False  # no nvidia-smi: stop quietly
+            time.sleep(1)
+
+    def flush(self, logger):
+        if not torch.cuda.is_available():
+            return
+        with self.lock:
+            samples, self.samples = self.samples, []
+        if samples:
+            busy = [b for b, _ in samples]
+            logger.record("gpu/busy_percent", float(np.mean(busy)))
+            logger.record("gpu/card_memory_mb", max(u for _, u in samples))
+        # What training itself holds: its peak this update, and what PyTorch keeps reserved.
+        logger.record("gpu/training_peak_mb", torch.cuda.max_memory_allocated() / 2**20)
+        logger.record("gpu/training_reserved_mb", torch.cuda.memory_reserved() / 2**20)
+        torch.cuda.reset_peak_memory_stats()
 
 
 class Metrics(BaseCallback):
@@ -62,7 +102,7 @@ class Metrics(BaseCallback):
 
     def flush(self, logger, prefix):
         for k, vals in self.sums.items():
-            logger.record(f"{prefix}/{k}", float(np.mean(vals)))
+            logger.record(k if "/" in k else f"{prefix}/{k}", float(np.mean(vals)))
         self.sums.clear()
 
 
@@ -107,9 +147,10 @@ def main():
     if start:
         # The PPO settings come from model.py, not the saved file, so changes there apply on resume.
         model = RecurrentPPO.load(start, env=env, device=args.device, tensorboard_log=str(RUNS), **PPO_KWARGS)
+        attach_table(model, env.unwrapped.table)
         print(f"starting from {start} ({model.num_timesteps} steps so far)")
     else:
-        model = make_model(env, device=args.device, tensorboard_log=str(RUNS))
+        model = make_model(env, env.unwrapped.table, device=args.device, tensorboard_log=str(RUNS))
 
     total, _ = model._setup_learn(args.steps, None, reset_num_timesteps=not args.resume,
                                   tb_log_name=f"mine_stage{args.stage}")
@@ -122,6 +163,8 @@ def main():
     n_steps = model.n_steps
     next_checkpoint = (model.num_timesteps // CHECKPOINT_EVERY + 1) * CHECKPOINT_EVERY
 
+    gpu = GpuWatch()
+    gpu.start()
     learner = None
     try:
         print("playing the first batch ...")
@@ -150,6 +193,7 @@ def main():
                 log.record("rollout/ep_rew_mean", safe_mean([e["r"] for e in player.ep_info_buffer]))
                 log.record("rollout/ep_len_mean", safe_mean([e["l"] for e in player.ep_info_buffer]))
             metrics.flush(log, "mine")
+            gpu.flush(log)
             log.record("time/fps", int((model.num_timesteps - model._num_timesteps_at_start) / elapsed))
             log.record("time/play_seconds", t_play)
             log.record("time/waiting_for_learner_seconds", t_wait)

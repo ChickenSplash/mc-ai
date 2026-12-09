@@ -9,22 +9,22 @@ cd "$(dirname "$0")"
 radius=${1:-1000}
 
 docker compose stop
-docker compose up -d --wait mc
-rcon() { docker exec mc-ai rcon-cli "$@"; }
+docker compose up -d --wait mc1
+rcon() { docker exec mc-ai-1 rcon-cli "$@"; }
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 rcon chunky world minecraft:overworld
 rcon chunky center 0 0
 rcon chunky radius "$radius"
 rcon chunky start
 echo "Generating radius $radius (about $(( (2*radius/16+1)**2 )) chunks)..."
-until docker logs --since "$since" mc-ai 2>&1 | grep -q "Task finished for minecraft:overworld"; do
-  docker logs --since "$since" mc-ai 2>&1 | grep -oE "Task running for minecraft:overworld.*" | tail -1 || true
+until docker logs --since "$since" mc-ai-1 2>&1 | grep -q "Task finished for minecraft:overworld"; do
+  docker logs --since "$since" mc-ai-1 2>&1 | grep -oE "Task running for minecraft:overworld.*" | tail -1 || true
   sleep 30
 done
 rcon save-all flush
-docker compose stop mc
+docker compose stop mc1
 for d in data{2..16}; do
   mkdir -p "$d"
-  rsync -a --delete data/world/ "$d/world/"
+  rsync -a --delete data1/world/ "$d/world/"
 done
 echo "Done: the same world is now in every server."

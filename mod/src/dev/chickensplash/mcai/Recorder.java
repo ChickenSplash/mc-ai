@@ -11,14 +11,11 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.Iterator;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.zip.GZIPOutputStream;
-import net.minecraft.core.BlockPos;
-import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.Input;
@@ -26,120 +23,60 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 
 /**
- * Records a human playing, as demonstrations for behaviour cloning. In chat:
- * <ul>
- *   <li>{@code !rec mine}: survival, full health, the "mine" kit, a random underground spot (as
- *       the bot's episodes start), then records until {@code !rec stop} or death.
- *   <li>{@code !rec mine here}: the same, but where you stand with what you carry.
- *   <li>{@code !rec stop} saves, {@code !rec discard} throws the recording away.
- * </ul>
- * Every {@link #FRAME_SKIP} ticks it writes the observation (exactly as the bot gets it) and what
- * you did over the next {@link #FRAME_SKIP} ticks, in the bot's action format, one JSON line each,
- * to {@code /demos/<task>/<time>-<player>.jsonl.gz}.
+ * Records every real player, all the time, as demonstrations: every {@link #FRAME_SKIP} ticks the
+ * snapshot (exactly as a bot gets it) and what the player did over the next {@link #FRAME_SKIP}
+ * ticks, in the bot's action format, one JSON line each.
+ *
+ * <p>Files: {@code <data>/<server>/<player>/<yyyyMMdd-HHmmss>.jsonl.gz}, a new one each
+ * session and each hour. First line {@code {"meta":...}} names the feature table; then
+ * {@code {"obs":...,"act":...}} lines; {@code {"gap":"dead"}} marks time spent dead; the last line
+ * is {@code {"obs":...,"end":why}}.
  */
 final class Recorder {
     static final int FRAME_SKIP = 4;
-    static final Path DIR = Path.of(System.getenv().getOrDefault("MC_AI_DEMOS", "/demos"));
+    static final long FILE_TICKS = 20L * 60 * 60;
 
+    private final Path dir;
+    private final String server;
+    private final String table;
     private final Map<UUID, Observer.Track> tracks;
     private final Map<UUID, Session> sessions = new HashMap<>();
 
-    Recorder(Map<UUID, Observer.Track> tracks) {
+    Recorder(Path dataDir, String server, String table, Map<UUID, Observer.Track> tracks) {
+        this.dir = dataDir.resolve(server);
+        this.server = server;
+        this.table = table;
         this.tracks = tracks;
     }
 
     private static final class Session {
-        String task;
         Path path;
         Writer out;
         Observer.Track track;
         JsonObject pending;
-        long steps;
-        int startTick;
+        long steps, startTick;
+        boolean dead;
         // The current window.
         int ticks, forward, strafe;
         boolean jump, sneak, sprint, destroying, using, usedItem, opened;
+        int clickSlot, click, drop, special;
         float yaw, pitch;
         int slot, hurtMobAt;
-        // Last tick, for spotting items used up and containers opened.
+        // Last tick, for spotting items used up and menus opened.
         Item mainItem, offItem;
         int mainCount, offCount, lastSlot;
         boolean menuOpen;
     }
 
-    /** Returns true if the message was a recorder command. */
-    boolean onChat(MinecraftServer server, ServerPlayer p, String text) {
-        if (!text.startsWith("!rec")) return false;
-        String[] a = text.trim().split("\\s+");
-        Session s = sessions.get(p.getUUID());
-        if (a.length < 2) {
-            tell(p, "!rec <task> [here] · !rec stop · !rec discard");
-        } else if (a[1].equals("stop")) {
-            if (s != null) finish(server, p, s, "stop");
-        } else if (a[1].equals("discard")) {
-            if (s != null) {
-                close(s);
-                sessions.remove(p.getUUID());
-                try {
-                    Files.deleteIfExists(s.path);
-                } catch (IOException ignored) {
-                }
-                tell(p, "Recording discarded");
-            }
-        } else if (s != null) {
-            tell(p, "Already recording " + s.task + ": !rec stop first");
-        } else {
-            start(server, p, a[1], a.length > 2 && a[2].equals("here"));
-        }
-        return true;
-    }
-
-    private void start(MinecraftServer server, ServerPlayer p, String task, boolean here) {
-        Session s = new Session();
-        s.task = task.replaceAll("[^a-z0-9_]", "");
-        String name = p.getGameProfile().name();
-        String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
-        s.path = DIR.resolve(s.task).resolve(stamp + "-" + name + ".jsonl.gz");
-        try {
-            Files.createDirectories(s.path.getParent());
-            s.out = new OutputStreamWriter(new GZIPOutputStream(Files.newOutputStream(s.path)), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            tell(p, "Cannot record: " + e.getMessage());
-            return;
-        }
-        Gym.run(server, "gamemode survival " + name);
-        if (!here) {
-            ServerLevel level = p.level();
-            BlockPos at = Scenario.underground(level, level.getRandom(), Gym.SPAWN_RADIUS, -58, -58, 2);
-            Scenario.kit(server, p, s.task);
-            float yaw = level.getRandom().nextFloat() * 360f - 180f;
-            Gym.run(server, String.format(Locale.ROOT, "tp %s %.1f %d %.1f %.1f 0", name, at.getX() + 0.5, at.getY(), at.getZ() + 0.5, yaw));
-        }
-        Scenario.heal(p);
-        s.track = tracks.computeIfAbsent(p.getUUID(), k -> new Observer.Track());
-        s.track.reset();
-        s.startTick = server.getTickCount();
-        JsonObject meta = new JsonObject();
-        meta.addProperty("task", s.task);
-        meta.addProperty("player", name);
-        meta.addProperty("frame_skip", FRAME_SKIP);
-        meta.addProperty("obs_version", 1);
-        meta.addProperty("here", here);
-        JsonObject line = new JsonObject();
-        line.add("meta", meta);
-        if (!write(s, line)) return;
-        sessions.put(p.getUUID(), s);
-        // The teleport applies on the next tick, so the first observation is taken then.
-        s.pending = null;
-        tell(p, "Recording " + s.task + (here ? " here" : "") + ": !rec stop when done");
-    }
-
-    void tick(MinecraftServer server) {
+    /** Call every tick; {@code isBot} tells the bots apart, which are never recorded. */
+    void tick(MinecraftServer srv, Predicate<ServerPlayer> isBot) {
+        for (ServerPlayer p : srv.getPlayerList().getPlayers())
+            if (!sessions.containsKey(p.getUUID()) && !isBot.test(p)) start(srv, p);
         Iterator<Map.Entry<UUID, Session>> it = sessions.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<UUID, Session> e = it.next();
             Session s = e.getValue();
-            ServerPlayer p = server.getPlayerList().getPlayer(e.getKey());
+            ServerPlayer p = srv.getPlayerList().getPlayer(e.getKey());
             if (p == null) {
                 endLine(s, null, "left");
                 close(s);
@@ -148,55 +85,116 @@ final class Recorder {
             }
             s.track.tick(p);
             if (!p.isAlive()) {
-                endLine(s, p, "death");
-                close(s);
-                it.remove();
-                tell(p, "Recording saved (died) · " + s.steps + " steps");
+                if (!s.dead) write(s, gap("dead"));
+                s.dead = true;
+                s.pending = null;
                 continue;
             }
+            s.dead = false;
             if (s.pending == null) {
-                s.pending = Observer.observe(p, s.track);
-                beginWindow(s, p);
+                begin(s, p);
                 continue;
             }
             accumulate(s, p);
             if (++s.ticks < FRAME_SKIP) continue;
-            JsonObject line = new JsonObject();
-            line.add("obs", s.pending);
-            line.add("act", action(s, p));
-            if (!write(s, line)) {
+            if (!flush(s, p)) {
                 it.remove();
                 continue;
             }
-            s.steps++;
-            s.pending = Observer.observe(p, s.track);
-            beginWindow(s, p);
-            if (s.steps % 5 == 0) {
-                int secs = (server.getTickCount() - s.startTick) / 20;
-                p.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "● REC %s · %d:%02d · %d steps",
-                        s.task, secs / 60, secs % 60, s.steps)), true);
+            if (srv.getTickCount() - s.startTick >= FILE_TICKS) {
+                endLine(s, p, "hour");
+                close(s);
+                it.remove();  // a fresh file starts next tick
+                continue;
             }
+            begin(s, p);
         }
     }
 
-    private void finish(MinecraftServer server, ServerPlayer p, Session s, String why) {
-        endLine(s, p, why);
-        close(s);
-        sessions.remove(p.getUUID());
-        tell(p, "Recording saved · " + s.steps + " steps · " + s.path.getFileName());
+    private void start(MinecraftServer srv, ServerPlayer p) {
+        Session s = new Session();
+        String name = p.getGameProfile().name();
+        String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+        s.path = dir.resolve(name).resolve(stamp + ".jsonl.gz");
+        try {
+            Files.createDirectories(s.path.getParent());
+            s.out = new OutputStreamWriter(new GZIPOutputStream(Files.newOutputStream(s.path)), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            McAi.LOG.warn("Cannot record {}: {}", name, e.toString());
+            return;
+        }
+        s.track = tracks.computeIfAbsent(p.getUUID(), k -> new Observer.Track());
+        s.track.reset();
+        s.startTick = srv.getTickCount();
+        JsonObject meta = new JsonObject();
+        meta.addProperty("player", name);
+        meta.addProperty("server", server);
+        meta.addProperty("table", table);
+        meta.addProperty("frame_skip", FRAME_SKIP);
+        meta.addProperty("obs_version", Observer.VERSION);
+        meta.addProperty("started", LocalDateTime.now().toString());
+        JsonObject line = new JsonObject();
+        line.add("meta", meta);
+        if (write(s, line)) sessions.put(p.getUUID(), s);
     }
 
-    /** The last line: the observation after the final action, so its reward can be worked out. */
-    private void endLine(Session s, ServerPlayer p, String why) {
+    /**
+     * A click, drop or special from a packet, just before the server acts on it. A step holds at
+     * most one of each kind: a second one in the same step (fast clicking) ends the step early, and
+     * a new step starts with a snapshot taken now, so every recorded click follows the snapshot it
+     * was made from.
+     */
+    void input(ServerPlayer p, int kind, int a, int b) {
+        Session s = sessions.get(p.getUUID());
+        if (s == null || s.pending == null) return;
+        boolean taken = switch (kind) {
+            case Inputs.CLICK -> s.clickSlot != 0;
+            case Inputs.DROP -> s.drop != 0;
+            default -> s.special != 0;
+        };
+        if (taken) {
+            if (!flush(s, p)) return;
+            begin(s, p);
+        }
+        switch (kind) {
+            case Inputs.CLICK -> {
+                s.clickSlot = a;
+                s.click = b;
+            }
+            case Inputs.DROP -> s.drop = a;
+            default -> s.special = a;
+        }
+    }
+
+    /** Writes the current step: its snapshot and what the player did since. */
+    private static boolean flush(Session s, ServerPlayer p) {
         JsonObject line = new JsonObject();
-        if (p != null) line.add("obs", Observer.observe(p, s.track));
+        line.add("obs", s.pending);
+        line.add("act", action(s, p));
+        if (!write(s, line)) return false;
+        s.steps++;
+        return true;
+    }
+
+    private static JsonObject gap(String why) {
+        JsonObject o = new JsonObject();
+        o.addProperty("gap", why);
+        return o;
+    }
+
+    /** The last line: the snapshot after the final action, so its reward can be worked out. */
+    private static void endLine(Session s, ServerPlayer p, String why) {
+        JsonObject line = new JsonObject();
+        if (p != null && p.isAlive()) line.add("obs", Observer.observe(p, s.track));
         line.addProperty("end", why);
         write(s, line);
     }
 
-    private static void beginWindow(Session s, ServerPlayer p) {
+    private static void begin(Session s, ServerPlayer p) {
+        s.pending = Observer.observe(p, s.track);
         s.ticks = s.forward = s.strafe = 0;
         s.jump = s.sneak = s.sprint = s.destroying = s.using = s.usedItem = s.opened = false;
+        s.clickSlot = s.click = s.drop = s.special = 0;
         s.yaw = p.getYRot();
         s.pitch = p.getXRot();
         s.slot = p.getInventory().getSelectedSlot();
@@ -229,6 +227,7 @@ final class Recorder {
             if (s.mainCount > 0 && (main.isEmpty() || main.getItem() == s.mainItem) && main.getCount() < s.mainCount) s.usedItem = true;
             if (s.offCount > 0 && (off.isEmpty() || off.getItem() == s.offItem) && off.getCount() < s.offCount) s.usedItem = true;
         }
+        // Opening a chest, crafting table or similar is a click of use.
         if (!s.menuOpen && p.containerMenu != p.inventoryMenu) s.opened = true;
         remember(s, p);
     }
@@ -245,20 +244,24 @@ final class Recorder {
         a.addProperty("pitch", Math.round((p.getXRot() - s.pitch) * 100) / 100.0);
         boolean hitMob = p.getLastHurtMobTimestamp() != s.hurtMobAt;
         a.addProperty("attack", s.destroying ? 2 : hitMob ? 1 : 0);
-        a.addProperty("use", s.using ? 2 : s.usedItem ? 1 : 0);
+        a.addProperty("use", s.using ? 2 : s.usedItem || s.opened ? 1 : 0);
         int slot = p.getInventory().getSelectedSlot();
         a.addProperty("hotbar", slot != s.slot ? slot + 1 : 0);
-        a.addProperty("special", s.opened ? 1 : 0);
+        a.addProperty("slot", s.clickSlot);
+        a.addProperty("click", s.click);
+        a.addProperty("drop", s.drop);
+        a.addProperty("special", s.special);
         return a;
     }
 
     private static boolean write(Session s, JsonObject line) {
+        if (s.out == null) return false;
         try {
             s.out.write(line.toString());
             s.out.write('\n');
             return true;
         } catch (IOException e) {
-            Gym.LOG.warn("Recording to {} failed: {}", s.path, e.toString());
+            McAi.LOG.warn("Recording to {} failed: {}", s.path, e.toString());
             close(s);
             return false;
         }
@@ -272,15 +275,11 @@ final class Recorder {
         s.out = null;
     }
 
-    void closeAll() {
-        sessions.values().forEach(s -> {
-            endLine(s, null, "server_stop");
+    void closeAll(MinecraftServer srv) {
+        sessions.forEach((id, s) -> {
+            endLine(s, srv.getPlayerList().getPlayer(id), "server_stop");
             close(s);
         });
         sessions.clear();
-    }
-
-    private static void tell(ServerPlayer p, String msg) {
-        p.sendSystemMessage(Component.literal("[mc-ai] " + msg));
     }
 }

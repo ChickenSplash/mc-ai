@@ -1,6 +1,6 @@
 """Sanity check against a server: a hand-written "tunnel forward" bot, printing what it sees.
 
-    uv run check_env.py [--port 5555] [--steps 200] [--tick-rate 20]
+    uv run check_env.py [--port 5555] [--steps 200] [--tick-rate 20]   (5555 = mc1, localhost:25567)
 
 Prints the block grid at head height (top = ahead, @ = the bot), the reward and events, so you can
 check the observation and the rewards match what you see in game.
@@ -14,18 +14,23 @@ import spec
 from mc_env import MinecraftEnv
 from tasks import StripMine
 
-CHARS = {0: " ", 1: ".", 2: "#", 3: "#", 4: "#", 5: "#", 18: "~", 19: "L", 20: "i", 51: "c"}
+def char(table, cell):
+    """unseen ' ', air '.', ore 'o', lava 'L', water '~', torch 'i', anything else '#'."""
+    if cell == 0:
+        return " "
+    name = table.state_name(cell - 1)
+    if name.endswith("air"):
+        return "."
+    if "c:ores" in table.state_tags(cell - 1):
+        return "o"
+    return {"lava": "L", "water": "~"}.get(name, "i" if "torch" in name else "#")
 
 
-def show(o):
+def show(table, o):
     head = o["blocks"][spec.GRID[0] // 2 + 1]  # one above the feet
     rows = []
     for a in reversed(range(head.shape[0])):  # ahead at the top
-        row = ""
-        for b in range(head.shape[1]):
-            c = int(head[a, b])
-            row += "@" if (a, b) == (7, 7) else ("o" if 10 <= c <= 17 else CHARS.get(c, "?"))
-        rows.append(row)
+        rows.append("".join("@" if (a, b) == (7, 7) else char(table, int(head[a, b])) for b in range(head.shape[1])))
     return "\n".join(rows)
 
 
@@ -39,8 +44,8 @@ def main():
     obs, _ = env.reset()
     raw = env.raw
     print("spawned at", raw["pos"], "yaw", raw["yaw"], "facing", raw["facing"])
-    print("inventory:", [s for s in raw["inv"] if s[0]])
-    print(show(obs))
+    print("inventory:", [(env.table.item_names[s[0]], s[1]) for s in raw["inv"] if s[0]])
+    print(show(env.table, obs))
     # Forward + hold attack, looking at the head-height block ahead; pitch back to level first.
     tunnel = spec.NOOP.copy()
     tunnel[0], tunnel[7] = 2, 2
@@ -53,13 +58,14 @@ def main():
         total += r
         ev = env.raw.get("ev", {})
         if ev.get("broken") or ev.get("hurt") or t % 50 == 0:
+            broken = [env.table.state_name(b) for b in ev.get("broken", [])]
             print(f"step {t:4d} r {r:+.2f} total {total:+.2f} mining {env.raw.get('mining', 0):.2f} "
-                  f"broken {ev.get('broken')} hurt {ev.get('hurt')} target {env.raw.get('target')}")
+                  f"broken {broken} hurt {ev.get('hurt')} target {env.raw.get('target')}")
         if term or trunc:
             print("episode over:", info.get("metrics"))
             break
-    print(show(obs))
-    print("entities:", env.raw.get("ents", [])[:3])
+    print(show(env.table, obs))
+    print("entities:", [env.table.ent_names[e[0]] for e in env.raw.get("ents", [])[:5]])
     env.close()
 
 

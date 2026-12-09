@@ -24,26 +24,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import net.fabricmc.api.DedicatedServerModInitializer;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
-import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.Container;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * A Gymnasium-style bridge driving several bots on one server. One Python client connects over
@@ -52,7 +42,8 @@ import org.slf4j.LoggerFactory;
  *
  * <ul>
  *   <li>{@code {"cmd":"config","bots":8,"frame_skip":4,"tick_rate":20}}: spawns the bots (and
- *       removes any beyond that number), replies {@code {"ok":true}} once all are in the world.
+ *       removes any beyond that number), replies {@code {"ok":true,"table":"<hash>"}} once all
+ *       are in the world; the hash names the feature table in {@code <data>/tables/}.
  *   <li>{@code {"cmd":"reset","bots":[0,3],"commands":[...],"scenario":{"type":"underground",
  *       "radius":900,"y":[-58,-40],"safe":2},"kit":"mine","after":["... {bot} ..."]}}: for each
  *       listed bot (all if left out): runs the commands, puts it at a fresh spot (or at
@@ -67,8 +58,9 @@ import org.slf4j.LoggerFactory;
  * <p>Action: {@code forward}, {@code strafe} (-1, 0, 1; +1 strafe is left), {@code jump},
  * {@code sneak}, {@code sprint} (booleans), {@code yaw}, {@code pitch} (degrees to turn),
  * {@code attack} and {@code use} (0 release, 1 click, 2 hold: hold attack to mine, hold use to
- * raise the shield or eat), {@code hotbar} (0 keep, 1-9 select), {@code special} (0 nothing, 1
- * put everything but tools, weapons, torches and food into the container in view).
+ * raise the shield or eat), {@code hotbar} (0 keep, 1-9 select), {@code slot} and {@code click}
+ * (a menu click, see {@link Inputs}), {@code drop} (0 none, 1 one, 2 the stack), {@code special}
+ * (0 nothing, 1 close the menu, 2 swap hands).
  *
  * <p>A bot never really dies, as respawning would hold up every other bot for several ticks:
  * its death is cancelled, it stops acting and reports {@code "alive":false} until it is reset.
@@ -76,10 +68,9 @@ import org.slf4j.LoggerFactory;
  * <p>While a client is connected and the game is waiting for its next message, the server thread
  * is held at the end of the tick, so the whole world stands still until Python answers: the game
  * and the agent stay in lockstep however slow either side is. With nobody connected the server
- * runs as normal. Human recordings ({@link Recorder}) are separate and need no client.
+ * runs as normal. Only made when {@code MC_AI_PORT} is set and Carpet is installed.
  */
-public final class Gym implements DedicatedServerModInitializer {
-    static final Logger LOG = LoggerFactory.getLogger("mc-ai-gym");
+final class Bridge {
     static final String BOT_PREFIX = "Bot";
     static final int READ_TIMEOUT_MS = 120_000;
     /** Wall-clock, as ticks can run thousands a second while the logins happen off-thread. */
@@ -120,21 +111,15 @@ public final class Gym implements DedicatedServerModInitializer {
     private final List<Bot> bots = new ArrayList<>();
     private final Map<String, Bot> botsByName = new HashMap<>();
 
-    private final Map<UUID, Observer.Track> tracks = new HashMap<>();
-    private final Recorder recorder = new Recorder(tracks);
+    private final Map<UUID, Observer.Track> tracks;
     private final JsonArray chat = new JsonArray();
+    private String table = "";
 
-    @Override
-    public void onInitializeServer() {
-        int port = Integer.parseInt(System.getenv().getOrDefault("MC_AI_PORT", "5555"));
-        Thread acceptor = new Thread(() -> accept(port), "mc-ai-gym accept");
+    Bridge(int port, Map<UUID, Observer.Track> tracks) {
+        this.tracks = tracks;
+        Thread acceptor = new Thread(() -> accept(port), "mc-ai accept");
         acceptor.setDaemon(true);
         acceptor.start();
-        ServerTickEvents.END_SERVER_TICK.register(this::tick);
-        PlayerBlockBreakEvents.AFTER.register((level, player, pos, state, be) -> {
-            Observer.Track t = tracks.get(player.getUUID());
-            if (t != null) t.broken.add(Vocab.block(state, level, pos));
-        });
         ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {
             if (!(entity instanceof EntityPlayerMPFake p)) return true;
             Bot b = botsByName.get(p.getGameProfile().name());
@@ -148,7 +133,6 @@ public final class Gym implements DedicatedServerModInitializer {
             return false;
         });
         ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
-            if (recorder.onChat(sender.level().getServer(), sender, message.signedContent())) return;
             if (client == null || sender instanceof EntityPlayerMPFake) return;
             if (chat.size() >= 32) chat.remove(0);
             JsonArray line = new JsonArray();
@@ -156,21 +140,29 @@ public final class Gym implements DedicatedServerModInitializer {
             line.add(message.signedContent());
             chat.add(line);
         });
-        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
-            recorder.closeAll();
-            drop();
-            try {
-                if (listener != null) listener.close();
-            } catch (IOException ignored) {
-            }
-        });
+    }
+
+    void setTable(String hash) {
+        table = hash;
+    }
+
+    boolean isBot(ServerPlayer p) {
+        return p instanceof EntityPlayerMPFake;
+    }
+
+    void stop() {
+        drop();
+        try {
+            if (listener != null) listener.close();
+        } catch (IOException ignored) {
+        }
     }
 
     private void accept(int port) {
         try (ServerSocket s = new ServerSocket()) {
             listener = s;
             s.bind(new InetSocketAddress(port));
-            LOG.info("Waiting for an agent on port {}", port);
+            McAi.LOG.info("Waiting for an agent on port {}", port);
             while (!s.isClosed()) {
                 Socket c = s.accept();
                 c.setTcpNoDelay(true);
@@ -180,13 +172,12 @@ public final class Gym implements DedicatedServerModInitializer {
                 if (old != null) old.close();
             }
         } catch (IOException e) {
-            if (listener == null || !listener.isClosed()) LOG.error("Agent listener stopped", e);
+            if (listener == null || !listener.isClosed()) McAi.LOG.error("Agent listener stopped", e);
         }
     }
 
-    private void tick(MinecraftServer server) {
+    void tick(MinecraftServer server) {
         this.server = server;
-        recorder.tick(server);
         Socket fresh = incoming;
         if (fresh != null) {
             incoming = null;
@@ -196,9 +187,9 @@ public final class Gym implements DedicatedServerModInitializer {
                 in = new BufferedReader(new InputStreamReader(fresh.getInputStream(), StandardCharsets.UTF_8));
                 out = new BufferedWriter(new OutputStreamWriter(fresh.getOutputStream(), StandardCharsets.UTF_8));
                 chat.asList().clear();
-                LOG.info("Agent connected from {}", fresh.getRemoteSocketAddress());
+                McAi.LOG.info("Agent connected from {}", fresh.getRemoteSocketAddress());
             } catch (IOException e) {
-                LOG.warn("Agent connection failed", e);
+                McAi.LOG.warn("Agent connection failed", e);
                 drop();
             }
         }
@@ -224,7 +215,7 @@ public final class Gym implements DedicatedServerModInitializer {
             }
             serve(server);
         } catch (IOException | RuntimeException e) {
-            LOG.warn("Agent dropped: {}", e.toString());
+            McAi.LOG.warn("Agent dropped: {}", e.toString());
             drop();
         }
     }
@@ -245,7 +236,7 @@ public final class Gym implements DedicatedServerModInitializer {
                     if (msg.has("frame_skip")) frameSkip = Math.max(1, msg.get("frame_skip").getAsInt());
                     if (msg.has("tick_rate")) {
                         float rate = msg.get("tick_rate").getAsFloat();
-                        run(server, "tick rate " + rate);
+                        McAi.run(server, "tick rate " + rate);
                         fastTicks = rate != 20f;
                     }
                     if (msg.has("bots")) setBots(server, msg.get("bots").getAsInt());
@@ -324,7 +315,9 @@ public final class Gym implements DedicatedServerModInitializer {
         JsonObject msg = pending;
         pending = null;
         if (!"reset".equals(msg.get("cmd").getAsString())) {
-            send(ok());
+            JsonObject reply = ok();
+            reply.addProperty("table", table);
+            send(reply);
             return true;
         }
         runAll(server, msg, "commands");
@@ -362,14 +355,14 @@ public final class Gym implements DedicatedServerModInitializer {
             JsonArray a = r.getAsJsonArray("spawn");
             for (int i = 0; i < Math.min(5, a.size()); i++) spawn[i] = a.get(i).getAsDouble();
         }
-        run(server, String.format(Locale.ROOT, "tp %s %.3f %.3f %.3f %.2f %.2f",
+        McAi.run(server, String.format(Locale.ROOT, "tp %s %.3f %.3f %.3f %.2f %.2f",
                 b.name, spawn[0], spawn[1], spawn[2], spawn[3], spawn[4]));
         bot = player(server, b);
         if (r.has("kit")) Scenario.kit(server, bot, r.get("kit").getAsString());
         bot.setDeltaMovement(Vec3.ZERO);
         Scenario.heal(bot);
         if (r.has("after"))
-            for (JsonElement c : r.getAsJsonArray("after")) run(server, c.getAsString().replace("{bot}", b.name));
+            for (JsonElement c : r.getAsJsonArray("after")) McAi.run(server, c.getAsString().replace("{bot}", b.name));
         track(bot).reset();
         b.episode++;
         b.step = 0;
@@ -390,7 +383,13 @@ public final class Gym implements DedicatedServerModInitializer {
         if (hotbar >= 1 && hotbar <= 9) bot.getInventory().setSelectedSlot(hotbar - 1);
         b.attackHeld = button(pack, ActionType.ATTACK, (int) num(a, "attack"), b.attackHeld);
         b.useHeld = button(pack, ActionType.USE, (int) num(a, "use"), b.useHeld);
-        if ((int) num(a, "special") == 1) deposit(bot);
+        int slot = (int) num(a, "slot");
+        if (slot > 0) Inputs.click(bot, slot, (int) num(a, "click"));
+        int drop = (int) num(a, "drop");
+        if (drop > 0) bot.drop(drop == 2);
+        int special = (int) num(a, "special");
+        if (special == Inputs.SPECIAL_CLOSE && bot.containerMenu != bot.inventoryMenu) bot.closeContainer();
+        if (special == Inputs.SPECIAL_SWAP_HANDS) pack.start(ActionType.SWAP_HANDS, Action.once());
     }
 
     /** 0 release, 1 click once, 2 hold (started once and kept going). Returns whether it is now held. */
@@ -404,45 +403,12 @@ public final class Gym implements DedicatedServerModInitializer {
         return false;
     }
 
-    /** Moves everything but tools, weapons, armour, torches and food into the container in view. */
-    private void deposit(ServerPlayer bot) {
-        HitResult hit = bot.pick(Observer.REACH, 1f, false);
-        if (!(hit instanceof BlockHitResult bh) || hit.getType() != HitResult.Type.BLOCK) return;
-        if (!(bot.level().getBlockEntity(bh.getBlockPos()) instanceof Container box)) return;
-        int moved = 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = bot.getInventory().getItem(i);
-            int cat = Vocab.item(st);
-            boolean keep = (cat >= Vocab.I_PICKAXE && cat <= Vocab.I_ARROW) || cat == Vocab.I_FOOD
-                    || (cat >= Vocab.I_HELMET && cat <= Vocab.I_BOOTS) || cat == 62;
-            if (st.isEmpty() || keep) continue;
-            int before = st.getCount();
-            for (int j = 0; j < box.getContainerSize() && !st.isEmpty(); j++) {
-                ItemStack there = box.getItem(j);
-                if (there.isEmpty()) {
-                    box.setItem(j, st.copy());
-                    st.setCount(0);
-                } else if (ItemStack.isSameItemSameComponents(there, st)) {
-                    int n = Math.min(st.getCount(), box.getMaxStackSize(there) - there.getCount());
-                    if (n > 0) {
-                        there.grow(n);
-                        st.shrink(n);
-                    }
-                }
-            }
-            moved += before - st.getCount();
-            bot.getInventory().setItem(i, st.isEmpty() ? ItemStack.EMPTY : st);
-        }
-        box.setChanged();
-        track(bot).deposited += moved;
-    }
-
     private JsonObject observe(MinecraftServer server, Bot b) {
         ServerPlayer p = player(server, b);
         JsonObject o;
         if (p == null || b.dead) {
             o = p == null ? new JsonObject() : Observer.observe(p, track(p));
-            o.addProperty("v", 1);
+            o.addProperty("v", Observer.VERSION);
             o.addProperty("alive", false);
         } else {
             o = Observer.observe(p, track(p));
@@ -482,11 +448,7 @@ public final class Gym implements DedicatedServerModInitializer {
 
     private static void runAll(MinecraftServer server, JsonObject msg, String key) {
         if (!msg.has(key)) return;
-        for (JsonElement c : msg.getAsJsonArray(key)) run(server, c.getAsString());
-    }
-
-    static void run(MinecraftServer server, String command) {
-        server.getCommands().performPrefixedCommand(server.createCommandSourceStack().withSuppressedOutput(), command);
+        for (JsonElement c : msg.getAsJsonArray(key)) McAi.run(server, c.getAsString());
     }
 
     private void send(JsonObject o) throws IOException {
@@ -496,13 +458,13 @@ public final class Gym implements DedicatedServerModInitializer {
     }
 
     private void drop() {
-        if (client != null) LOG.info("Agent disconnected");
+        if (client != null) McAi.LOG.info("Agent disconnected");
         try {
             if (client != null) client.close();
         } catch (IOException ignored) {
         }
         client = null;
-        if (fastTicks && server != null) run(server, "tick rate 20");
+        if (fastTicks && server != null) McAi.run(server, "tick rate 20");
         fastTicks = false;
         in = null;
         out = null;
