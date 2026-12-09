@@ -78,7 +78,7 @@ Detached training: `setsid nohup uv run python -W ignore train.py --resume > ../
 
 ## Notes
 
-- **Feature tables:** each server writes the table for its own game version and mods, named by a hash, and every snapshot and recording names the one it uses. The creative server's table differs from the training servers' (other mods, another Fabric API). That is fine: the network only sees table rows, never raw ids. `bc.py` trains on one table at a time (recordings with another are skipped, with a message).
+- **Feature tables:** each server writes the table for its own game version and mods, named by a hash, and every snapshot and recording names the one it uses. The creative server's table differs from the training servers' (other mods, another Fabric API). That is fine: the network only sees table rows, never raw ids. `bc.py` turns every recording into the newest recording's table by name (`spec.Remap`: blocks by name and state, items, mobs, effects, menus and professions by name), so all of them train together; anything the newest table lacks reads as nothing, and it says so.
 - **Episodes (mine, stage 1):** a random spot within 900 blocks of 0,0, y -58 to -40, liquids within 2 blocks turned to stone, no hostile mobs, the mining kit, 1500 steps (5 minutes). Rewards: see `docs/rewards.html`.
 - **Worlds fill with holes** over time. Re-run `server/pregen.sh` for a fresh copy.
 - **Gamerules** are snake_case in 26.x (`gamerule spawn_monsters false`).

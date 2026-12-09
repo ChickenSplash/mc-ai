@@ -17,6 +17,8 @@ What it learns from, step by step (each run prints the counts):
   left out, with a few seconds either side.
 - Fights count more: while a hostile mob is after the player or a creeper's fuse is running, and a
   few seconds either side, each step weighs FIGHT_WEIGHT times as much (not stacking).
+- Recordings made with another feature table (another server's mods, an older mod version) are
+  turned into the newest recording's table by name (spec.Remap), so they all train together.
 - Spec v2 recordings (mod 0.4, 0.5) are repaired: riding is worked out from the mount moving with
   the player, and the right click that got them on (which those mods didn't record) is put back
   on the step whose crosshair was on the mount.
@@ -120,6 +122,15 @@ def _fighting(raw, table):
         if name == "creeper" and special > 0:
             return True
     return False
+
+
+def read_meta(path):
+    """A recording's first line (its meta), or {} if nothing has reached the file yet."""
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            return json.loads(f.readline()).get("meta", {})
+    except (EOFError, OSError, ValueError, zlib.error):
+        return {}
 
 
 def load_recording(path, stats):
@@ -258,17 +269,28 @@ def main():
     files = sorted(p for p in RECORDINGS.glob(f"{args.server}/{args.player}/*.jsonl.gz") if p.parts[-3] != "tables")
     if not files:
         raise SystemExit(f"no recordings in {RECORDINGS}/{args.server}/{args.player}/")
-    table_hash, segments = None, []
+    # Everything is turned into the table of the newest recording (its file name is when it started).
+    files = [f for f in files if read_meta(f).get("table")]
+    if not files:
+        raise SystemExit("no recordings with any lines yet")
+    table_hash = read_meta(max(files, key=lambda f: f.name))["table"]
+    target = spec.Table.load(table_hash)
+    remaps, segments = {}, []
     stats = Counter()
     for f in files:
         h, segs = load_recording(f, stats)
-        if table_hash is None:
-            table_hash = h
+        note = ""
         if h != table_hash:
-            print(f"  skipping {f.relative_to(RECORDINGS)}: another game version (table {h})")
-            continue
+            if h not in remaps:
+                remaps[h] = spec.Remap(spec.Table.load(h), target)
+                for kind, names in remaps[h].missing.items():
+                    if names:
+                        print(f"  table {h}: {len(names)} {kind} not in {table_hash}, read as nothing: {', '.join(names[:8])}")
+            for seg in segs:
+                remaps[h](seg["obs"])
+            note = f" (table {h} turned into {table_hash})"
         steps = sum(len(s["act"]) for s in segs)
-        print(f"  {f.relative_to(RECORDINGS)}: {steps} steps in {len(segs)} part(s)")
+        print(f"  {f.relative_to(RECORDINGS)}: {steps} steps in {len(segs)} part(s){note}")
         segments += segs
     total = sum(len(s["act"]) for s in segments)
     if not total:

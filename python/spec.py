@@ -248,6 +248,9 @@ class Table:
         self.effects = np.concatenate([np.zeros((1, rows.shape[1]), np.float32), rows])
         self.effect_words = np.asarray([[0] * NAME_WORDS] + [word_ids(nm) for nm in f["names"]], np.int64)
 
+        self.effect_names = f["names"]
+        self.menu_names = t["menus"]["names"]
+        self.profession_names = t.get("professions", {}).get("names", [])
         self.menu_words = np.asarray([[0] * NAME_WORDS, word_ids("inventory"), word_ids("mount_inventory")]
                                      + [word_ids(nm) for nm in t["menus"]["names"]], np.int64)
         self.profession_words = np.asarray([[0] * NAME_WORDS] + [word_ids(nm) for nm in
@@ -270,6 +273,16 @@ class Table:
             raise FileNotFoundError(f"feature table {path} missing: the mod writes it when the server starts")
         with gzip.open(path, "rt", encoding="utf-8") as f:
             return Table(json.load(f), hash_)
+
+    def state_keys(self):
+        """Each block state as (block name, its place among that block's states): the same in any
+        table of the same game version, whatever ids mods shift it to."""
+        seen, keys = {}, []
+        for blk in self.state_block:
+            name = self.block_names[blk]
+            keys.append((name, seen.get(name, 0)))
+            seen[name] = seen.get(name, 0) + 1
+        return keys
 
     def state_name(self, state_id):
         return self.block_names[self.state_block[state_id]]
@@ -418,6 +431,57 @@ def encode(raw, task="idle", goal=None, prev_action=NOOP):
     for i, (ticks, drops) in enumerate(raw.get("tools", [])[:9]):
         o["tools"][i] = (0 if ticks < 0 else 1 / max(ticks, 1), float(ticks < 0), drops)
     return o
+
+
+class Remap:
+    """Turns encoded observations made with one feature table into another table's ids, matching
+    everything by name, so recordings from different tables (another server's mods, a mod update)
+    can train together. Anything the target table doesn't have becomes 0 (unseen, empty, none),
+    and `missing` counts what that happened to.
+    """
+
+    def __init__(self, src, dst):
+        def by_name(src_names, dst_names, offset):
+            index = {n: i for i, n in enumerate(dst_names)}
+            out = np.zeros(len(src_names) + offset, np.int64)
+            for i, n in enumerate(src_names):
+                j = index.get(n)
+                out[i + offset] = 0 if j is None else j + offset
+            return out, [n for n in src_names if n not in index]
+
+        keys = {k: i for i, k in enumerate(dst.state_keys())}
+        self.states = np.zeros(len(src.state_block) + 1, np.int64)
+        missing = set()
+        for i, k in enumerate(src.state_keys()):
+            j = keys.get(k)
+            self.states[i + 1] = 0 if j is None else j + 1
+            if j is None:
+                missing.add(k[0])
+        self.items, m_items = by_name(src.item_names, dst.item_names, 0)
+        self.ents, m_ents = by_name(src.ent_names, dst.ent_names, 1)
+        self.effects, _ = by_name(src.effect_names, dst.effect_names, 1)
+        self.profs, _ = by_name(src.profession_names, dst.profession_names, 1)
+        menus, _ = by_name(src.menu_names, dst.menu_names, 1)  # id + 1, 0 missing
+        # Menu rows: 0 none, 1 own inventory, 2 mount, then id + 3.
+        self.menus = np.concatenate([[0, 1, 2], np.where(menus[1:] == 0, 0, menus[1:] + 2)])
+        self.missing = {"blocks": sorted(missing), "items": m_items, "entities": m_ents}
+
+    def __call__(self, o):
+        """Remaps a dict of (stacked) observation arrays in place."""
+        look = lambda table, a: table[np.clip(a.astype(np.int64), 0, len(table) - 1)]
+        o["blocks"][:] = look(self.states, o["blocks"])
+        o["target_ids"][..., 0] = look(self.states, o["target_ids"][..., 0])
+        o["target_ids"][..., 1] = look(self.ents, o["target_ids"][..., 1])
+        o["stack_ids"][:] = look(self.items, o["stack_ids"])
+        o["trade_ids"][:] = look(self.items, o["trade_ids"])
+        o["effect_ids"][:] = look(self.effects, o["effect_ids"])
+        o["vehicle_id"][:] = look(self.ents, o["vehicle_id"])
+        o["ent_ids"][..., 0] = look(self.ents, o["ent_ids"][..., 0])
+        o["ent_ids"][..., 1] = look(self.items, o["ent_ids"][..., 1])
+        o["ent_ids"][..., 2] = look(self.items, o["ent_ids"][..., 2])
+        o["ent_ids"][..., 3] = look(self.profs, o["ent_ids"][..., 3])
+        o["menu"][..., 0] = look(self.menus, o["menu"][..., 0])
+        return o
 
 
 def to_mod(action):
